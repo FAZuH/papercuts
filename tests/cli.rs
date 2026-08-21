@@ -2245,6 +2245,111 @@ fn markdown_format_is_byte_deterministic() {
 }
 
 #[test]
+fn table_format_renders_rows_age_footer_and_is_byte_deterministic() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("cuts.jsonl");
+    let cases = [
+        ("2026-07-01T00:00:00Z", "old blocker", "blocker", "ops"),
+        ("2026-07-09T18:00:00Z", "new major", "major", "shell"),
+    ];
+    let mut blocker_id = String::new();
+    for (now, text, severity, tag) in cases {
+        let output = command()
+            .env("PAPERCUTS_NOW", now)
+            .arg("--file")
+            .arg(&file)
+            .args([
+                "add",
+                text,
+                "--agent",
+                "tester",
+                "--severity",
+                severity,
+                "--tag",
+                tag,
+            ])
+            .output()
+            .unwrap();
+        let added: SuccessEnvelope<AddData> = success(&output);
+        if severity == "blocker" {
+            blocker_id = added.data.record.id;
+        }
+    }
+    let full = run_file(&file, &["list", "--format", "table"]);
+    assert!(full.status.success());
+    assert!(full.stderr.is_empty());
+    let table = String::from_utf8(full.stdout.clone()).unwrap();
+    assert!(table.starts_with("ID"));
+    for column in ["SEVERITY", "STATUS", "AGE", "AGENT", "TEXT", "TAGS"] {
+        assert!(table.contains(column), "missing column {column}");
+    }
+    assert!(table.contains(&blocker_id));
+    assert!(table.contains("blocker"));
+    assert!(table.contains("open"));
+    assert!(table.contains("old blocker"));
+    assert!(table.contains("tester"));
+    assert!(table.contains("ops"));
+    assert!(table.contains("new major"));
+    assert!(table.contains("30m"));
+    assert!(table.contains("8d"));
+    assert!(serde_json::from_str::<Value>(&table).is_err());
+
+    let limited = run_file(&file, &["list", "--format", "table", "--limit", "1"]);
+    assert!(limited.status.success());
+    assert!(limited.stderr.is_empty());
+    let limited = String::from_utf8(limited.stdout).unwrap();
+    assert!(limited.contains(&blocker_id));
+    assert!(!limited.contains("new major"));
+    assert!(limited.contains("… 1 more (raise --limit)"));
+
+    let repeat = run_file(&file, &["list", "--format", "table"]);
+    assert!(repeat.status.success());
+    assert_eq!(full.stdout, repeat.stdout);
+}
+
+#[test]
+fn table_format_empty_result_prints_placeholder_and_warning() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("cuts.jsonl");
+    std::fs::write(&file, "").unwrap();
+    let output = run_file(&file, &["list", "--format", "table"]);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(table.starts_with("ID"));
+    assert!(table.contains("no matching papercuts"));
+    assert!(table.contains("note: no papercuts matched; try --status all or broader filters"));
+}
+
+#[test]
+fn help_lists_subcommand_and_flag_descriptions() {
+    let root = run(&["--help"]);
+    assert!(root.status.success());
+    let help = String::from_utf8(root.stdout).unwrap();
+    for description in [
+        "File a papercut ('-' reads text from stdin)",
+        "List papercuts (default: open only, severity-first then newest)",
+        "Mark one or more papercuts resolved",
+        "Print the machine contract for self-orientation",
+        "Validate the log file (diagnose-only)",
+    ] {
+        assert!(
+            help.contains(description),
+            "root --help missing: {description}"
+        );
+    }
+    let add = String::from_utf8(run(&["add", "--help"]).stdout).unwrap();
+    assert!(add.contains("reads from stdin"));
+    assert!(add.contains("drives the severity-first sort"));
+    assert!(add.contains("without appending"));
+    let list = String::from_utf8(run(&["list", "--help"]).stdout).unwrap();
+    assert!(list.contains("Max items to show"));
+    assert!(list.contains("md/table"));
+    let resolve = String::from_utf8(run(&["resolve", "--help"]).stdout).unwrap();
+    assert!(resolve.contains("leading hyphens accepted"));
+}
+
+#[test]
 fn doctor_reports_gitignored_finding() {
     let git_available = std::process::Command::new("git")
         .arg("--version")
