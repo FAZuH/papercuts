@@ -30,7 +30,7 @@ For focused Rust tests, `cargo test` accepts one positional filter: use one shar
 ## Invariants (do not break)
 
 - Append-only: nothing rewrites the log file, ever. The only bytes added are appends (including the tear-healing `\n`).
-- stdout = data only, one envelope; stderr = errors only. `--format md` is the sole raw-output exception.
-- Deterministic: same input + `PAPERCUTS_NOW` → byte-identical output.
+- stdout = data only, one envelope; stderr = errors only. `--format md` and `--format table` are the sole raw-output exceptions.
+- Deterministic: same input + `PAPERCUTS_NOW` → byte-identical output (non-TTY stdout; `--format table` widens its text column to a live terminal).
 - Empty results are exit 0. Not-found IDs are 66. Lock timeout is 75 + `retryable:true`.
 - Dogfood: when you hit friction working here, `cargo run -- add "..."`.

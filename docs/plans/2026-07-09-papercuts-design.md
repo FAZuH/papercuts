@@ -1,6 +1,6 @@
 # papercuts — design doc
 
-2026-07-09. Coordinator-authored. Status: r4 — amended for Wave 2 evidence and multi-resolve behavior. See Amendments for full triage provenance.
+2026-07-09. Coordinator-authored. Status: r5 — amended for Wave 2 evidence, multi-resolve behavior, and the `table` output format. See Amendments for full triage provenance.
 
 ## Thesis and provenance
 
@@ -26,7 +26,7 @@ papercuts doctor                # validate the log file (diagnose-only)
 
 `log` is an alias of `add` (the verb people will guess from Steve's post); `add` is canonical.
 
-Global flags: `--file <PATH>` (explicit log file, overrides discovery; relative paths resolve against cwd) and `--pretty` (pretty-print JSON output; no-op for `--format md`). No `--quiet` in v1 (cut — its interaction with data output was underspecified; warnings ride in `meta`, which is already machine-skippable). No color anywhere, ever (agent-only tool; there is nothing to colorize — output is JSON).
+Global flags: `--file <PATH>` (explicit log file, overrides discovery; relative paths resolve against cwd) and `--pretty` (pretty-print JSON output; no-op for the raw formats `md`/`table`). No `--quiet` in v1 (cut — its interaction with data output was underspecified; warnings ride in `meta`, which is already machine-skippable). No color anywhere, ever (agent-only tool; there is nothing to colorize — output is JSON).
 
 ### `add`
 
@@ -47,7 +47,7 @@ Global flags: `--file <PATH>` (explicit log file, overrides discovery; relative 
 
 - Filters: `--status open|resolved|all` (default `open`), `--agent`, `--tag`, `--severity`, `--since <RFC3339 | Nd | Nh>`. All filters inspect **cut** fields (`--since` compares the cut's `ts`, never the resolve's).
 - `--limit N` (default 50) — bounded output by default; envelope carries `count` (items returned), `total` (matches before limit), `truncated` (`total > count`). The limit slices AFTER the normative sort, so `--limit 1` returns the highest-severity-then-newest match.
-- `--format json|md` (default `json`; `jsonl` cut in r3 — one envelope is the contract). `md` is the **sole raw-output exception** in the tool: raw Markdown on stdout, no envelope, warnings as a trailing `> note:` blockquote.
+- `--format json|md|table` (default `json`; `jsonl` cut in r3 — one envelope is the contract). `md` and `table` are the **raw-output exceptions** in the tool: raw text on stdout, no envelope, warnings as trailing note lines (`> note:` blockquote for md, `note:` for table). `table` (r5) is the human terminal view: a plain-text table (ID, severity, status, relative age, agent, tags, whitespace-collapsed text last) whose text column expands to fill the terminal width when stdout is a TTY and falls back to a fixed layout when piped — no color — plus a `… N more (raise --limit)` footer when truncated and a `no matching papercuts` placeholder when empty.
 - Empty result is exit 0 with an empty array and a hint in `meta.warnings` — never exit 1. A **missing log file at a discovered default location** is virtual empty state (exit 0, warning `"no papercuts file yet; papercuts add creates it"`); a missing file at an **explicit** `--file`/`PAPERCUTS_FILE` path is exit 66.
 
 ### `resolve`
@@ -131,7 +131,7 @@ Concurrency (r3-hardened): mutations may perform syntactic normalization and for
 2. Lines that fail to parse, or parse to an unknown `kind`, are skipped and counted in `meta.warnings` (forward compatibility; `doctor` reports them with line numbers).
 3. `cut` events: **first occurrence of an ID wins**; later duplicates are ignored (this is what makes git concat-merges and idempotent-add races self-healing). Evidence is excluded from the ID, so duplicate-ID adds keep the first cut and do not store later evidence.
 4. `resolve` events: mark the ID resolved, recording the **first** resolve's `ts`/`agent`/`note`. A resolve whose ID has not been seen *by end of file* is an **orphan**: counted in `meta.warnings`, otherwise ignored (a resolve line may legitimately precede its cut line after a merge, so resolution status is computed after the full scan).
-5. Sort for output: severity rank (blocker > major > minor), then `ts` descending, then `id` ascending; tags sorted within each record. Same ordering for every format — `md` output is deterministic.
+5. Sort for output: severity rank (blocker > major > minor), then `ts` descending, then `id` ascending; tags sorted within each record. Same ordering for every format — `md` and `table` output are deterministic (the `table` age column is derived from the effective now, so `PAPERCUTS_NOW` pins it; its column layout is fixed whenever stdout is not a TTY).
 
 `--since` semantics: relative durations (`Nd`/`Nh`) are computed against the effective now (`PAPERCUTS_NOW` if set, else wall clock UTC). Absolute values must be full RFC3339 with offset (`Z` accepted); date-only input is rejected with a `suggested_fix` showing both forms (ambiguous timezone — reject, don't guess).
 
@@ -200,6 +200,10 @@ Second decorrelated review: 1 blocker, 12 major, 1 minor. Triage:
 Wave 2 adds optional cut evidence without changing the v1 identity or fold rules. A cut may carry `evidence` with optional `cmd`, integer `exit`, `stderr`, and `note` fields; absent fields are omitted during serialization, and stderr is read and redacted in full before its sanitized value is capped at 4096 valid UTF-8 bytes. To keep memory bounded, `--stderr-file` rejects regular files over 1 MiB rather than raw-truncating them before redaction. On Unix it opens the path nonblocking, then validates metadata from that opened handle; symlinks therefore resolve to a regular-file handle when accepted, while a FIFO, device, directory, or a symlink resolving to one is rejected. Evidence strings pass a deterministic best-effort redactor for assignment/header forms involving key, token, secret, password, authorization, and bearer, plus long high-entropy token shapes. It preserves structurally obvious paths and URLs, including repository-relative paths and schemeless hostnames, but this remains heuristic and does not make raw environment dumps safe to submit.
 
 Evidence is not included in the content-addressed ID. Duplicate cut events remain first-cut-wins, and duplicate-ID `add` returns the first record with a `duplicate_cut` warning stating that later evidence was not stored. Resolve events remain first-resolve-wins. Multi-ID `resolve` may normalize and format-validate arguments before discovery and locking, then performs all state-dependent matching, status checks, and append decisions under one exclusive-lock critical section; one ID retains `{changed,record}`, while two or more IDs return `{changed,records:[...]}` in canonical ID order. Validation failures append nothing.
+
+## Amendments (r5, human list format 2026-08-22)
+
+`list` gains `--format table`: a second raw-output exception alongside `md` (the r3 "sole raw-output exception" wording is hereby generalized). Motivation: the tool is agent-first and JSON stays the default, but the humans reviewing a backlog scan a terminal — `md` is a document-oriented digest (section headers, full RFC3339 timestamps) and is too verbose for a quick glance. `table` is a plain-text table (ID, severity, status, relative age, agent, tags, collapsed text last) with no color (the no-color rule of the external contract stands — it also keeps output deterministic and pipe-safe). The text column expands to fill the live terminal width when stdout is a TTY (`TIOCGWINSZ` via the already-required `libc` dependency; no new crate), with the tags column sized to the visible rows up to a cap and the text column floored at a minimum on very narrow terminals; when stdout is not a TTY the table renders the fixed 115-column layout, so piped output — tests, agents, redirects — stays byte-deterministic. The age column is derived from the effective now, so `PAPERCUTS_NOW` pins it like every other format; the normative sort is unchanged and identical across formats. Truncation renders as a `… N more (raise --limit)` footer, warnings as trailing `note:` lines, and an empty result as a `no matching papercuts` placeholder — all raw text, exit 0. The `schema` self-description and AGENTS.md invariant line were updated to match.
 
 ## Wave plan
 
