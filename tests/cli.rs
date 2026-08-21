@@ -2322,6 +2322,34 @@ fn table_format_empty_result_prints_placeholder_and_warning() {
 }
 
 #[test]
+fn help_lists_subcommand_and_flag_descriptions() {
+    let root = run(&["--help"]);
+    assert!(root.status.success());
+    let help = String::from_utf8(root.stdout).unwrap();
+    for description in [
+        "File a papercut ('-' reads text from stdin)",
+        "List papercuts (default: open only, severity-first then newest)",
+        "Mark one or more papercuts resolved",
+        "Print the machine contract for self-orientation",
+        "Validate the log file (diagnose-only)",
+    ] {
+        assert!(
+            help.contains(description),
+            "root --help missing: {description}"
+        );
+    }
+    let add = String::from_utf8(run(&["add", "--help"]).stdout).unwrap();
+    assert!(add.contains("reads from stdin"));
+    assert!(add.contains("drives the severity-first sort"));
+    assert!(add.contains("without appending"));
+    let list = String::from_utf8(run(&["list", "--help"]).stdout).unwrap();
+    assert!(list.contains("Max items to show"));
+    assert!(list.contains("md/table"));
+    let resolve = String::from_utf8(run(&["resolve", "--help"]).stdout).unwrap();
+    assert!(resolve.contains("leading hyphens accepted"));
+}
+
+#[test]
 fn doctor_reports_gitignored_finding() {
     let git_available = std::process::Command::new("git")
         .arg("--version")

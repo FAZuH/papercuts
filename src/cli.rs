@@ -14,10 +14,19 @@ use std::path::PathBuf;
     rename_all = "kebab-case"
 )]
 pub struct Cli {
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Explicit log file; overrides discovery; relative paths resolve against cwd"
+    )]
     pub file: Option<PathBuf>,
 
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Pretty-print JSON output; no-op for raw formats"
+    )]
     pub pretty: bool,
 
     #[command(subcommand)]
@@ -26,26 +35,39 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    #[command(alias = "log")]
+    #[command(alias = "log", about = "File a papercut ('-' reads text from stdin)")]
     Add(AddArgs),
+    #[command(about = "List papercuts (default: open only, severity-first then newest)")]
     List(ListArgs),
+    #[command(about = "Mark one or more papercuts resolved")]
     Resolve(ResolveArgs),
+    #[command(about = "Print the machine contract for self-orientation")]
     Schema {
-        #[arg(value_enum, default_value_t = SchemaTarget::All)]
+        #[arg(
+            value_enum,
+            default_value_t = SchemaTarget::All,
+            help = "Which slice of the contract to print"
+        )]
         target: SchemaTarget,
     },
+    #[command(about = "Validate the log file (diagnose-only)")]
     Doctor,
 }
 
 #[derive(Debug, Args)]
 pub struct AddArgs {
-    #[arg(value_name = "TEXT")]
+    #[arg(value_name = "TEXT", help = "Papercut text; '-' reads from stdin")]
     pub text: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Agent name; overrides detection and PAPERCUTS_AGENT")]
     pub agent: Option<String>,
-    #[arg(long = "tag")]
+    #[arg(long = "tag", help = "Tag; repeatable")]
     pub tags: Vec<String>,
-    #[arg(long, value_enum, default_value_t = Severity::Minor)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = Severity::Minor,
+        help = "How much it hurt; drives the severity-first sort"
+    )]
     pub severity: Severity,
     #[arg(
         long,
@@ -69,25 +91,33 @@ pub struct AddArgs {
         help = "Additional evidence or filing note"
     )]
     pub evidence: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Validate and print the record without appending")]
     pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    #[arg(long, value_enum, default_value_t = StatusFilter::Open)]
+    #[arg(long, value_enum, default_value_t = StatusFilter::Open, help = "Filter by status")]
     pub status: StatusFilter,
-    #[arg(long)]
+    #[arg(long, help = "Filter by exact agent name")]
     pub agent: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Filter by tag")]
     pub tag: Option<String>,
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help = "Filter by severity")]
     pub severity: Option<Severity>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Only cuts at or after this instant; full RFC3339, Nd, or Nh"
+    )]
     pub since: Option<String>,
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = 50, help = "Max items to show")]
     pub limit: usize,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = OutputFormat::Json,
+        help = "json envelope, or raw md/table for humans"
+    )]
     pub format: OutputFormat,
 }
 
@@ -100,11 +130,15 @@ pub struct ResolveArgs {
         help = "One or more IDs or unique prefixes"
     )]
     pub ids: Vec<String>,
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Resolution note; leading hyphens accepted"
+    )]
     pub note: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Agent name; overrides detection and PAPERCUTS_AGENT")]
     pub agent: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Show what would change without appending")]
     pub dry_run: bool,
 }
 
