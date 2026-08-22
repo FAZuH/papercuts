@@ -24,6 +24,7 @@ Papercuts live in an **append-only JSONL file** — by default `.papercuts.jsonl
 ```bash
 papercuts add "text"            # file a papercut (also: papercuts log, or pipe stdin to add -)
 papercuts list                  # open papercuts, severity-first then newest, JSON envelope
+papercuts list --format table   # terminal table for humans (text fills your terminal)
 papercuts list --format md      # human review digest
 papercuts resolve pc_9f2c        # mark one fixed (unique ID prefix ok)
 papercuts resolve pc_9f2c pc_a81e # resolve several atomically
@@ -57,7 +58,7 @@ once if you need the full contract. Attach `--cmd`, `--exit`, or `--stderr-file`
 when filing tool failures; never feed raw environment dumps.
 ```
 
-Then periodically: `papercuts list --format md` and fix what your agents keep tripping over.
+Then periodically: `papercuts list --format table` for a quick scan (or `--format md` for a review digest) and fix what your agents keep tripping over.
 
 ## Team modes
 

@@ -153,6 +153,7 @@ pub enum StatusFilter {
 pub enum OutputFormat {
     Json,
     Md,
+    Table,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -181,11 +182,17 @@ mod tests {
 
         let cli = Cli::try_parse_from(["papercuts", "list"]).unwrap();
         let Command::List(args) = cli.command else {
-            panic!("expected list")
+            panic!("expected add")
         };
         assert_eq!(args.status, StatusFilter::Open);
         assert_eq!(args.limit, 50);
         assert_eq!(args.format, OutputFormat::Json);
+
+        let cli = Cli::try_parse_from(["papercuts", "list", "--format", "table"]).unwrap();
+        let Command::List(args) = cli.command else {
+            panic!("expected list")
+        };
+        assert_eq!(args.format, OutputFormat::Table);
     }
 
     #[test]
