@@ -72,6 +72,8 @@ Duplicate lines after a merge are harmless — the fold is first-wins and `paper
 
 **Private.** Prefer not to commit them? `echo .papercuts.jsonl >> .gitignore`, or point `PAPERCUTS_FILE` somewhere else entirely. Outside a git repo, papercuts go to `~/.papercuts/log.jsonl`.
 
+**Global.** Want one shared backlog across all repos? Pass `-g/--global` to any command and papercuts use a single store at your system data dir (`$XDG_DATA_HOME/papercuts/log.jsonl`, defaulting to `~/.local/share/papercuts/log.jsonl`). Cuts still record which repo they were filed from. `-g` overrides `PAPERCUTS_FILE` and cannot be combined with `--file`.
+
 ## Contract
 
 Everything an agent needs is in `papercuts schema`: commands and flags with read-only/appends annotations, env vars (`PAPERCUTS_FILE`, `PAPERCUTS_AGENT`, `PAPERCUTS_NOW`), record shapes, error codes, and the exit-code dictionary (0 success · 2 usage · 65 bad input · 66 not found · 70 internal · 74 I/O · 75 lock timeout, retryable · 77 permission denied · 78 config). Empty results are exit 0, never errors.

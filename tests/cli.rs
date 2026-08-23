@@ -25,6 +25,7 @@ fn command() -> Command {
         .env("PAPERCUTS_NOW", NOW)
         .env_remove("PAPERCUTS_FILE")
         .env_remove("PAPERCUTS_AGENT")
+        .env_remove("XDG_DATA_HOME")
         .env_remove("CLAUDECODE");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("CODEX_")
@@ -2069,6 +2070,99 @@ fn discovery_precedence_virtual_empty_and_git_file_root() {
 }
 
 #[test]
+fn global_mode_precedence_semantics_and_isolation() {
+    let temp = TempDir::new().unwrap();
+    let data_home = temp.path().join("data");
+    let env_file = temp.path().join("env.jsonl");
+    let global_log = data_home.join("papercuts/log.jsonl");
+
+    let listed: SuccessEnvelope<ListData> = success(
+        &command()
+            .env("XDG_DATA_HOME", &data_home)
+            .env("PAPERCUTS_FILE", &env_file)
+            .args(["-g", "list"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        listed.meta.file.as_deref(),
+        Some(global_log.to_str().unwrap())
+    );
+    assert!(listed.data.items.is_empty());
+    assert!(
+        listed
+            .meta
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("no papercuts file"))
+    );
+    assert!(!global_log.exists(), "list must not create the global file");
+
+    error(
+        &run(&["-g", "--file", "cuts.jsonl", "list"]),
+        2,
+        "invalid_argument",
+    );
+
+    let repo_root = std::env::current_dir().unwrap();
+    let added: SuccessEnvelope<AddData> = success(
+        &command()
+            .env("XDG_DATA_HOME", &data_home)
+            .args(["-g", "add", "global cut", "--agent", "tester"])
+            .output()
+            .unwrap(),
+    );
+    assert!(global_log.exists(), "add must create the global store dirs");
+    assert_eq!(
+        added.data.record.repo.as_deref(),
+        Some(repo_root.to_str().unwrap())
+    );
+
+    let again: SuccessEnvelope<ListData> = success(
+        &command()
+            .env("XDG_DATA_HOME", &data_home)
+            .args(["-g", "list"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(again.data.count, 1);
+    assert_eq!(again.data.items[0].cut.text, "global cut");
+
+    let doctor: SuccessEnvelope<DoctorData> = success(
+        &command()
+            .env("XDG_DATA_HOME", &data_home)
+            .args(["-g", "doctor"])
+            .output()
+            .unwrap(),
+    );
+    assert!(doctor.data.healthy);
+
+    error(
+        &command()
+            .env_remove("HOME")
+            .args(["-g", "list"])
+            .output()
+            .unwrap(),
+        78,
+        "config_error",
+    );
+}
+
+#[test]
+fn global_mode_relative_xdg_data_home_is_unresolvable() {
+    error(
+        &command()
+            .env("XDG_DATA_HOME", "relative/path")
+            .env_remove("HOME")
+            .args(["-g", "list"])
+            .output()
+            .unwrap(),
+        78,
+        "config_error",
+    );
+}
+
+#[test]
 fn fixed_clock_fresh_state_is_byte_deterministic_and_retry_is_duplicate_safe() {
     let temp = TempDir::new().unwrap();
     let file = temp.path().join("cuts.jsonl");
@@ -2332,6 +2426,7 @@ fn help_lists_subcommand_and_flag_descriptions() {
         "Mark one or more papercuts resolved",
         "Print the machine contract for self-orientation",
         "Validate the log file (diagnose-only)",
+        "Use the shared store in the system data dir instead of repo-local discovery",
     ] {
         assert!(
             help.contains(description),
