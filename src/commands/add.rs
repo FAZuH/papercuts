@@ -22,8 +22,14 @@ pub struct AddData {
     pub record: CutRecord,
 }
 
-pub fn run(args: AddArgs, file: Option<PathBuf>, pretty: bool, now: Timestamp) -> AppResult<i32> {
-    let resolved = store::discover(file)?;
+pub fn run(
+    args: AddArgs,
+    file: Option<PathBuf>,
+    global: bool,
+    pretty: bool,
+    now: Timestamp,
+) -> AppResult<i32> {
+    let resolved = store::discover(file, global)?;
     let evidence = build_evidence(&args)?;
     let text = read_text(args.text)?;
     if text.trim().is_empty() {

@@ -34,13 +34,38 @@ struct WarningCounts {
     orphans: usize,
 }
 
-pub fn discover(flag: Option<PathBuf>) -> AppResult<ResolvedFile> {
+pub fn discover(flag: Option<PathBuf>, global: bool) -> AppResult<ResolvedFile> {
     let cwd = std::env::current_dir().map_err(|error| AppError::from_io(error, Path::new(".")))?;
     let repo = find_repo_root(&cwd);
     if let Some(path) = flag {
         return Ok(ResolvedFile {
             path: absolute(&cwd, path),
             explicit: true,
+            repo,
+        });
+    }
+    if global {
+        let xdg_ok = std::env::var_os("XDG_DATA_HOME")
+            .is_some_and(|value| !value.is_empty() && Path::new(&value).is_absolute());
+        let home_set = std::env::var_os("HOME").is_some_and(|value| !value.is_empty());
+        // dirs discards a set-but-relative XDG_DATA_HOME and falls back to
+        // HOME or the passwd database, so gate on what dirs would actually
+        // accept; otherwise an unconfigured environment resolves silently.
+        let data_dir = if xdg_ok || home_set {
+            dirs::data_dir()
+        } else {
+            None
+        };
+        return Ok(ResolvedFile {
+            path: data_dir
+                .ok_or_else(|| {
+                    AppError::config(
+                        "cannot resolve the system data directory for the global papercuts file",
+                        "Set XDG_DATA_HOME or HOME, or pass --file PATH.",
+                    )
+                })?
+                .join("papercuts/log.jsonl"),
+            explicit: false,
             repo,
         });
     }

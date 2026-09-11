@@ -23,8 +23,8 @@ pub struct Finding {
     pub message: String,
 }
 
-pub fn run(file: Option<PathBuf>, pretty: bool) -> AppResult<i32> {
-    let resolved = store::discover(file)?;
+pub fn run(file: Option<PathBuf>, global: bool, pretty: bool) -> AppResult<i32> {
+    let resolved = store::discover(file, global)?;
     let mut warnings = Vec::new();
     let (mut data, file_existed) = match store::with_shared(&resolved.path, |log| {
         let bytes = store::read_bytes(log, &resolved.path)?;

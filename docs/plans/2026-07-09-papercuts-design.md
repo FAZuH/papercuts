@@ -1,6 +1,6 @@
 # papercuts — design doc
 
-2026-07-09. Coordinator-authored. Status: r5 — amended for Wave 2 evidence, multi-resolve behavior, and the `table` output format. See Amendments for full triage provenance.
+2026-07-09. Coordinator-authored. Status: r6 — amended for Wave 2 evidence, multi-resolve behavior, the `table` output format, and global mode (`-g`). See Amendments for full triage provenance.
 
 ## Thesis and provenance
 
@@ -204,6 +204,10 @@ Evidence is not included in the content-addressed ID. Duplicate cut events remai
 ## Amendments (r5, human list format 2026-08-22)
 
 `list` gains `--format table`: a second raw-output exception alongside `md` (the r3 "sole raw-output exception" wording is hereby generalized). Motivation: the tool is agent-first and JSON stays the default, but the humans reviewing a backlog scan a terminal — `md` is a document-oriented digest (section headers, full RFC3339 timestamps) and is too verbose for a quick glance. `table` is a plain-text table (ID, severity, status, relative age, agent, tags, collapsed text last) with no color (the no-color rule of the external contract stands — it also keeps output deterministic and pipe-safe). The text column expands to fill the live terminal width when stdout is a TTY (`TIOCGWINSZ` via the already-required `libc` dependency; no new crate), with the tags column sized to the visible rows up to a cap and the text column floored at a minimum on very narrow terminals; when stdout is not a TTY the table renders the fixed 115-column layout, so piped output — tests, agents, redirects — stays byte-deterministic. The age column is derived from the effective now, so `PAPERCUTS_NOW` pins it like every other format; the normative sort is unchanged and identical across formats. Truncation renders as a `… N more (raise --limit)` footer, warnings as trailing `note:` lines, and an empty result as a `no matching papercuts` placeholder — all raw text, exit 0. The `schema` self-description and AGENTS.md invariant line were updated to match.
+
+## Amendments (r6, global mode 2026-08-23)
+
+`add`, `list`, `resolve`, and `doctor` gain a global flag `-g/--global` that points the tool at one shared store at `<data_dir>/papercuts/log.jsonl` (via `dirs::data_dir()`; on Linux `$XDG_DATA_HOME` or `$HOME/.local/share`) instead of repo-local discovery. The effective discovery chain becomes: `--file` ⊕ `-g` (mutually exclusive — passing both is a hard clap conflict, exit 2 `invalid_argument`) → `-g` → `PAPERCUTS_FILE` → repo walk-up → `$HOME/.papercuts/log.jsonl`; `-g` beats the env var. A missing global file is a virtual empty state (`explicit: false`): reads succeed with an empty result and a warning, and the file plus its parent directories are created on the first append. The origin-repo stamp still comes from walking up from cwd, so cuts filed with `-g` keep recording which repo they were hit in. The branch treats `XDG_DATA_HOME` as present only when it is non-empty and absolute (matching the acceptance test `dirs` itself applies — a set-but-relative value is silently discarded) and `HOME` as present when non-empty; if neither qualifies it reports exit 78 `config_error` with a hint pointing at those variables or `--file PATH`. This gate deliberately mirrors the local no-HOME arm instead of trusting `dirs::data_dir()` alone, whose passwd-database fallback would silently resolve an unconfigured environment and make the misconfiguration untestable. No new error codes; no migration of existing local logs; local (no `-g`) behavior is byte-for-byte unchanged.
 
 ## Wave plan
 
