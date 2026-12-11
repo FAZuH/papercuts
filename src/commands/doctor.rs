@@ -1,13 +1,21 @@
-use crate::error::{AppError, AppResult};
-use crate::output::{self, Meta};
-use crate::store;
-use crate::{CutRecord, ResolveRecord, compute_id};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::CutRecord;
+use crate::ResolveRecord;
+use crate::compute_id;
+use crate::error::AppError;
+use crate::error::AppResult;
+use crate::output::Meta;
+use crate::output::{self};
+use crate::store;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DoctorData {

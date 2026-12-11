@@ -1,8 +1,12 @@
 #![cfg(unix)]
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+
 use tempfile::TempDir;
 
 const LOST_IDS: [&str; 4] = [

@@ -3,10 +3,17 @@
 //! State is tracked only where the fold's answer depends on history:
 //! first-wins cut payload and the resolved-id set.
 
-use papercuts::store::fold_bytes;
-use papercuts::{CutRecord, ItemStatus, ResolveRecord, Severity, compute_id, parse_since};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+
+use papercuts::CutRecord;
+use papercuts::ItemStatus;
+use papercuts::ResolveRecord;
+use papercuts::Severity;
+use papercuts::compute_id;
+use papercuts::parse_since;
+use papercuts::store::fold_bytes;
 use tear_pbt::prelude::*;
 
 const ID1: &str = "pc_000000000001";

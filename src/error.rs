@@ -1,5 +1,7 @@
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+use serde_json::Value;
+use serde_json::json;
 use thiserror::Error;
 
 pub type AppResult<T> = Result<T, AppError>;
@@ -221,8 +223,9 @@ impl AppError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::io::ErrorKind;
+
+    use super::*;
 
     #[test]
     fn io_not_found_maps_to_io_error_74() {

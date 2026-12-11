@@ -1,20 +1,26 @@
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::Barrier;
+use std::thread;
+
 use assert_cmd::Command;
+use papercuts::ItemStatus;
+use papercuts::Severity;
 use papercuts::commands::add::AddData;
 use papercuts::commands::doctor::DoctorData;
 use papercuts::commands::list::ListData;
 use papercuts::commands::resolve::ResolveData;
 use papercuts::commands::resolve::ResolveManyData;
+use papercuts::compute_id;
 use papercuts::error::exit_code_map;
-use papercuts::output::{ErrorEnvelope, SuccessEnvelope};
-use papercuts::{ItemStatus, Severity, compute_id};
+use papercuts::output::ErrorEnvelope;
+use papercuts::output::SuccessEnvelope;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
-use std::sync::{Arc, Barrier};
-use std::thread;
+use serde_json::Value;
+use serde_json::json;
 use tempfile::TempDir;
 
 const NOW: &str = "2026-07-09T18:30:00.123456Z";
@@ -865,7 +871,8 @@ fn stderr_file_requires_a_regular_file_and_follows_regular_file_symlinks() {
 #[cfg(unix)]
 #[test]
 fn stderr_file_errors_are_structured_and_specific() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
 
     let temp = TempDir::new().unwrap();
     let file = temp.path().join("cuts.jsonl");

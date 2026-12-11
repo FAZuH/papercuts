@@ -6,11 +6,18 @@ pub mod error;
 pub mod output;
 pub mod store;
 
-use crate::error::{AppError, AppResult};
-use jiff::{SignedDuration, Timestamp, Unit};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
+
+use jiff::SignedDuration;
+use jiff::Timestamp;
+use jiff::Unit;
+use serde::Deserialize;
+use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
+
+use crate::error::AppError;
+use crate::error::AppResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]

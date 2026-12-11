@@ -1,11 +1,21 @@
-use crate::cli::ResolveArgs;
-use crate::error::{AppError, AppResult};
-use crate::output::{self, Meta};
-use crate::store;
-use crate::{ItemStatus, ListItem, Resolution, ResolveRecord, format_timestamp, resolve_agent};
-use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+use jiff::Timestamp;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::ItemStatus;
+use crate::ListItem;
+use crate::Resolution;
+use crate::ResolveRecord;
+use crate::cli::ResolveArgs;
+use crate::error::AppError;
+use crate::error::AppResult;
+use crate::format_timestamp;
+use crate::output::Meta;
+use crate::output::{self};
+use crate::resolve_agent;
+use crate::store;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ResolveData {

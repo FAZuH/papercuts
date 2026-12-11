@@ -5,10 +5,13 @@ pub mod mcp;
 pub mod resolve;
 pub mod schema;
 
-use crate::cli::{Cli, Command};
-use crate::error::{AppError, AppResult};
-use crate::output;
 use jiff::Timestamp;
+
+use crate::cli::Cli;
+use crate::cli::Command;
+use crate::error::AppError;
+use crate::error::AppResult;
+use crate::output;
 
 pub fn run(cli: Cli, now: Timestamp) -> AppResult<i32> {
     match cli.command {

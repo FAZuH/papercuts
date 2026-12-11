@@ -1,6 +1,11 @@
-use crate::Severity;
-use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+use clap::Args;
+use clap::Parser;
+use clap::Subcommand;
+use clap::ValueEnum;
+
+use crate::Severity;
 
 #[derive(Debug, Parser)]
 #[command(

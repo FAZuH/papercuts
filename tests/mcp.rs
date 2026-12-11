@@ -1,6 +1,9 @@
-use serde_json::{Value, json};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::process::Stdio;
+
+use serde_json::Value;
+use serde_json::json;
 use tempfile::TempDir;
 
 fn run_server(temp: &TempDir, requests: &[Value]) -> Vec<Value> {

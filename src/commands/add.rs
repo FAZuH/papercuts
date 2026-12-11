@@ -1,18 +1,28 @@
-use crate::cli::AddArgs;
-use crate::error::{AppError, AppResult};
-use crate::output::{self, Meta};
-use crate::store;
-use crate::{CutRecord, Evidence, compute_id, format_timestamp, resolve_agent};
-use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 #[cfg(not(unix))]
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+
+use jiff::Timestamp;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::CutRecord;
+use crate::Evidence;
+use crate::cli::AddArgs;
+use crate::compute_id;
+use crate::error::AppError;
+use crate::error::AppResult;
+use crate::format_timestamp;
+use crate::output::Meta;
+use crate::output::{self};
+use crate::resolve_agent;
+use crate::store;
 
 const STDERR_INPUT_LIMIT: u64 = 1024 * 1024;
 
@@ -650,7 +660,8 @@ fn read_text(text: Option<String>) -> AppResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_evidence, sensitive_key};
+    use super::redact_evidence;
+    use super::sensitive_key;
 
     #[test]
     fn redacts_quoted_json_keys_with_unicode_whitespace() {

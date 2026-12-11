@@ -1,12 +1,27 @@
-use crate::error::{AppError, AppResult};
-use crate::{CutRecord, ItemStatus, ListItem, Resolution, ResolveRecord};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
+
+use serde_json::Value;
+use serde_json::json;
+
+use crate::CutRecord;
+use crate::ItemStatus;
+use crate::ListItem;
+use crate::Resolution;
+use crate::ResolveRecord;
+use crate::error::AppError;
+use crate::error::AppResult;
 
 const LOCK_ATTEMPTS: usize = 50;
 const LOCK_DELAY: Duration = Duration::from_millis(100);
@@ -371,10 +386,13 @@ fn warning(warnings: &mut Vec<String>, count: usize, label: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{Severity, compute_id};
     use std::io::Write;
+
     use tempfile::TempDir;
+
+    use super::*;
+    use crate::Severity;
+    use crate::compute_id;
 
     fn cut(id: &str) -> String {
         cut_with_text(id, "x")

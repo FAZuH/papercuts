@@ -1,7 +1,11 @@
-use crate::error::AppError;
-use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::io::{self};
+
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
-use std::io::{self, Write};
+
+use crate::error::AppError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {

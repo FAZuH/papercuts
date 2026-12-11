@@ -1,6 +1,8 @@
+use serde_json::Value;
+use serde_json::json;
+
 use crate::cli::SchemaTarget;
 use crate::error;
-use serde_json::{Value, json};
 
 pub fn contract(target: SchemaTarget) -> Value {
     let records = json!({

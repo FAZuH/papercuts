@@ -1,12 +1,32 @@
-use crate::cli::{AddArgs, ListArgs, OutputFormat, ResolveArgs, SchemaTarget, StatusFilter};
-use crate::commands::{add, doctor, list, resolve, schema};
-use crate::error::{AppError, AppResult};
-use crate::output::{ErrorBody, ErrorEnvelope, Meta, SuccessEnvelope};
-use crate::{Severity, effective_now, store};
+use std::io::BufRead;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+
 use serde::Serialize;
-use serde_json::{Value, json};
-use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use serde_json::Value;
+use serde_json::json;
+
+use crate::Severity;
+use crate::cli::AddArgs;
+use crate::cli::ListArgs;
+use crate::cli::OutputFormat;
+use crate::cli::ResolveArgs;
+use crate::cli::SchemaTarget;
+use crate::cli::StatusFilter;
+use crate::commands::add;
+use crate::commands::doctor;
+use crate::commands::list;
+use crate::commands::resolve;
+use crate::commands::schema;
+use crate::effective_now;
+use crate::error::AppError;
+use crate::error::AppResult;
+use crate::output::ErrorBody;
+use crate::output::ErrorEnvelope;
+use crate::output::Meta;
+use crate::output::SuccessEnvelope;
+use crate::store;
 
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
