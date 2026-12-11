@@ -1,6 +1,7 @@
 pub mod add;
 pub mod doctor;
 pub mod list;
+pub mod mcp;
 pub mod resolve;
 pub mod schema;
 
@@ -20,5 +21,6 @@ pub fn run(cli: Cli, now: Timestamp) -> AppResult<i32> {
             Ok(0)
         }
         Command::Doctor => doctor::run(cli.file, cli.pretty),
+        Command::Mcp => mcp::run(cli.file),
     }
 }

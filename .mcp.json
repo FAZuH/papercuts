@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "papercuts": {
+      "command": "papercuts",
+      "args": ["mcp"]
+    }
+  }
+}

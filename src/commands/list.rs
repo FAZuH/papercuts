@@ -5,7 +5,8 @@ use crate::store;
 use crate::{ItemStatus, ListItem, Severity, parse_since};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::io::{IsTerminal, Write};
+use std::fmt::Write as _;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -17,6 +18,24 @@ pub struct ListData {
 }
 
 pub fn run(args: ListArgs, file: Option<PathBuf>, pretty: bool, now: Timestamp) -> AppResult<i32> {
+    let format = args.format;
+    let (data, meta) = execute(args, file, now)?;
+    match format {
+        OutputFormat::Md => print!("{}", render_markdown(&data.items, &meta.warnings)?),
+        OutputFormat::Table => print!("{}", render_table(&data, &meta.warnings, now)?),
+        OutputFormat::Json => {
+            output::write_success(data, pretty, meta)
+                .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+        }
+    }
+    Ok(0)
+}
+
+pub fn execute(
+    args: ListArgs,
+    file: Option<PathBuf>,
+    now: Timestamp,
+) -> AppResult<(ListData, Meta)> {
     let resolved = store::discover(file)?;
     let mut warnings = Vec::new();
     let folded = match store::with_shared(&resolved.path, |log| {
@@ -84,22 +103,14 @@ pub fn run(args: ListArgs, file: Option<PathBuf>, pretty: bool, now: Timestamp) 
     if data.items.is_empty() {
         warnings.push("no papercuts matched; try --status all or broader filters".into());
     }
-    match args.format {
-        OutputFormat::Md => write_markdown(&data.items, &warnings)?,
-        OutputFormat::Table => write_table(&data, &warnings, now)?,
-        OutputFormat::Json => {
-            let mut meta = Meta::new();
-            meta.file = Some(resolved.path.to_string_lossy().into_owned());
-            meta.warnings = warnings;
-            output::write_success(data, pretty, meta)
-                .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
-        }
-    }
-    Ok(0)
+    let mut meta = Meta::new();
+    meta.file = Some(resolved.path.to_string_lossy().into_owned());
+    meta.warnings = warnings;
+    Ok((data, meta))
 }
 
-fn write_markdown(items: &[ListItem], warnings: &[String]) -> AppResult<()> {
-    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+pub fn render_markdown(items: &[ListItem], warnings: &[String]) -> AppResult<String> {
+    let mut output = String::new();
     for severity in [Severity::Blocker, Severity::Major, Severity::Minor] {
         let matching: Vec<_> = items
             .iter()
@@ -117,7 +128,7 @@ fn write_markdown(items: &[ListItem], warnings: &[String]) -> AppResult<()> {
                 Severity::Minor => "Minor",
             }
         )
-        .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+        .expect("writing to a String cannot fail");
         for item in matching {
             let id = if item.status == ItemStatus::Resolved {
                 format!("~~{}~~", item.cut.id)
@@ -134,14 +145,13 @@ fn write_markdown(items: &[ListItem], warnings: &[String]) -> AppResult<()> {
                 "- [{id}] {} — {}, {}{tags}",
                 item.cut.text, item.cut.agent, item.cut.ts
             )
-            .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+            .expect("writing to a String cannot fail");
         }
     }
     for warning in warnings {
-        writeln!(output, "> note: {warning}")
-            .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+        writeln!(output, "> note: {warning}").expect("writing to a String cannot fail");
     }
-    Ok(())
+    Ok(output)
 }
 
 const TABLE_AGE_MINUTE: i64 = 60;
@@ -156,15 +166,15 @@ const TABLE_TAGS_WIDTH_MAX: usize = 24;
 const TABLE_FIXED_WIDTH: usize = 15 + 8 + 8 + 4 + 12; // id, severity, status, age, agent
 const TABLE_GUTTER_WIDTH: usize = 2 * 6; // between the seven columns
 
-fn write_table(data: &ListData, warnings: &[String], now: Timestamp) -> AppResult<()> {
+pub fn render_table(data: &ListData, warnings: &[String], now: Timestamp) -> AppResult<String> {
     let (text_width, tags_width) = table_column_widths(terminal_width(), &data.items);
-    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut output = String::new();
     writeln!(
         output,
         "{:<15}  {:<8}  {:<8}  {:<4}  {:<12}  {:<tags_width$}  TEXT",
         "ID", "SEVERITY", "STATUS", "AGE", "AGENT", "TAGS"
     )
-    .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+    .expect("writing to a String cannot fail");
     for item in &data.items {
         let status = if item.status == ItemStatus::Resolved {
             "resolved"
@@ -188,23 +198,20 @@ fn write_table(data: &ListData, warnings: &[String], now: Timestamp) -> AppResul
             fit_cell(&item.cut.tags.join(","), tags_width),
             fit_cell(&text, text_width),
         )
-        .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+        .expect("writing to a String cannot fail");
     }
     if data.items.is_empty() {
-        writeln!(output, "no matching papercuts")
-            .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+        writeln!(output, "no matching papercuts").expect("writing to a String cannot fail");
     }
     if data.truncated {
-        writeln!(output)
-            .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+        writeln!(output).expect("writing to a String cannot fail");
         writeln!(output, "… {} more (raise --limit)", data.total - data.count)
-            .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+            .expect("writing to a String cannot fail");
     }
     for warning in warnings {
-        writeln!(output, "note: {warning}")
-            .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+        writeln!(output, "note: {warning}").expect("writing to a String cannot fail");
     }
-    Ok(())
+    Ok(output)
 }
 
 fn terminal_width() -> Option<usize> {

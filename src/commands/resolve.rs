@@ -19,12 +19,31 @@ pub struct ResolveManyData {
     pub records: Vec<ListItem>,
 }
 
+#[derive(Debug)]
+pub enum ResolveOutput {
+    One(Box<ResolveData>),
+    Many(Box<ResolveManyData>),
+}
+
 pub fn run(
     args: ResolveArgs,
     file: Option<PathBuf>,
     pretty: bool,
     now: Timestamp,
 ) -> AppResult<i32> {
+    match execute(args, file, now)? {
+        (ResolveOutput::One(data), meta) => output::write_success(data, pretty, meta),
+        (ResolveOutput::Many(data), meta) => output::write_success(data, pretty, meta),
+    }
+    .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+    Ok(0)
+}
+
+pub fn execute(
+    args: ResolveArgs,
+    file: Option<PathBuf>,
+    now: Timestamp,
+) -> AppResult<(ResolveOutput, Meta)> {
     let prefixes: Vec<_> = args
         .ids
         .iter()
@@ -137,21 +156,15 @@ pub fn run(
         meta.warnings
             .push("dry run; no resolve event appended".into());
     }
-    if !many {
-        output::write_success(
-            ResolveData {
-                changed,
-                record: records.into_iter().next().expect("one record"),
-            },
-            pretty,
-            meta,
-        )
-        .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+    let output = if !many {
+        ResolveOutput::One(Box::new(ResolveData {
+            changed,
+            record: records.into_iter().next().expect("one record"),
+        }))
     } else {
-        output::write_success(ResolveManyData { changed, records }, pretty, meta)
-            .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
-    }
-    Ok(0)
+        ResolveOutput::Many(Box::new(ResolveManyData { changed, records }))
+    };
+    Ok((output, meta))
 }
 
 fn normalize_prefix(input: &str) -> AppResult<String> {

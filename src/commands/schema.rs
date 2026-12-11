@@ -25,7 +25,8 @@ pub fn contract(target: SchemaTarget) -> Value {
                 "list": {"flags":{"--status":"open|resolved|all; default open","--agent":"NAME","--tag":"TAG","--severity":"minor|major|blocker","--since":"full RFC3339|Nd|Nh","--limit":"N; default 50","--format":"json|md|table; default json"},"output":"{items,count,total,truncated}; md and table are raw output with no envelope; table widens its text column to the terminal on a TTY, fixed layout when piped","read_only":true,"appends":false,"destructive":false},
                 "resolve": {"positional":"one or more IDs; optional pc_ plus at least 4 hex digits each","flags":{"--note":"TEXT; leading hyphens accepted","--agent":"NAME","--dry-run":"boolean"},"output":{"one":"{changed,record-with-resolution}","two_or_more":"{changed,records:[...]}; IDs are canonicalized, sorted, and duplicate inputs collapse; mixed already-resolved IDs warn with a sorted count/list"},"read_only":false,"appends":true,"destructive":false},
                 "schema": {"positional":"all|record|error|exit-codes; default all","read_only":true,"appends":false,"destructive":false},
-                "doctor": {"flags":{},"output":"{healthy,findings,checked_lines}","exit_codes":{"0":"healthy","1":"findings"},"read_only":true,"appends":false,"destructive":false}
+                "doctor": {"flags":{},"output":"{healthy,findings,checked_lines}","exit_codes":{"0":"healthy","1":"findings"},"read_only":true,"appends":false,"destructive":false},
+                "mcp": {"flags":{},"output":"JSON-RPC 2.0 over stdio; tools papercuts_add|papercuts_list|papercuts_resolve|papercuts_doctor|papercuts_schema; resources papercuts://schema and papercuts://log","read_only":false,"appends":true,"destructive":false}
             },
             "global_flags": ["--file <PATH>","--pretty"],
             "env": {

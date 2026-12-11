@@ -24,6 +24,14 @@ pub struct Finding {
 }
 
 pub fn run(file: Option<PathBuf>, pretty: bool) -> AppResult<i32> {
+    let (data, meta) = execute(file)?;
+    let exit = i32::from(!data.healthy);
+    output::write_success(data, pretty, meta)
+        .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+    Ok(exit)
+}
+
+pub fn execute(file: Option<PathBuf>) -> AppResult<(DoctorData, Meta)> {
     let resolved = store::discover(file)?;
     let mut warnings = Vec::new();
     let (mut data, file_existed) = match store::with_shared(&resolved.path, |log| {
@@ -70,13 +78,10 @@ pub fn run(file: Option<PathBuf>, pretty: bool) -> AppResult<i32> {
         });
         data.healthy = false;
     }
-    let exit = i32::from(!data.healthy);
     let mut meta = Meta::new();
     meta.file = Some(resolved.path.to_string_lossy().into_owned());
     meta.warnings = warnings;
-    output::write_success(data, pretty, meta)
-        .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
-    Ok(exit)
+    Ok((data, meta))
 }
 
 fn inspect(bytes: &[u8]) -> DoctorData {

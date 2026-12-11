@@ -52,6 +52,8 @@ pub enum Command {
     },
     #[command(about = "Validate the log file (diagnose-only)")]
     Doctor,
+    #[command(about = "Run the MCP server on stdio (tools: add/list/resolve/doctor/schema)")]
+    Mcp,
 }
 
 #[derive(Debug, Args)]

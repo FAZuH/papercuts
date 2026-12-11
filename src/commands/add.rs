@@ -23,6 +23,13 @@ pub struct AddData {
 }
 
 pub fn run(args: AddArgs, file: Option<PathBuf>, pretty: bool, now: Timestamp) -> AppResult<i32> {
+    let (data, meta) = execute(args, file, now)?;
+    output::write_success(data, pretty, meta)
+        .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
+    Ok(0)
+}
+
+pub fn execute(args: AddArgs, file: Option<PathBuf>, now: Timestamp) -> AppResult<(AddData, Meta)> {
     let resolved = store::discover(file)?;
     let evidence = build_evidence(&args)?;
     let text = read_text(args.text)?;
@@ -120,9 +127,7 @@ pub fn run(args: AddArgs, file: Option<PathBuf>, pretty: bool, now: Timestamp) -
     meta.file = Some(resolved.path.to_string_lossy().into_owned());
     meta.agent_source = Some(source.into());
     meta.warnings = warnings;
-    output::write_success(AddData { changed, record }, pretty, meta)
-        .map_err(|error| AppError::from_io(error, std::path::Path::new("stdout")))?;
-    Ok(0)
+    Ok((AddData { changed, record }, meta))
 }
 
 fn build_evidence(args: &AddArgs) -> AppResult<Option<Evidence>> {
