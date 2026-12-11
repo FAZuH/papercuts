@@ -1,3 +1,10 @@
+## [0.1.2](https://github.com/FAZuH/papercuts/compare/v0.1.1...v0.1.2) (2026-12-11)
+
+
+### Features
+
+* add MCP HTTP transport with bearer-token auth ([14a70f8](https://github.com/FAZuH/papercuts/commit/14a70f87d10b5059778ed0042a685bfe68b000b7))
+
 ## [0.1.1](https://github.com/FAZuH/papercuts/compare/v0.1.0...v0.1.1) (2026-12-11)
 
 ## [0.1.0](https://github.com/FAZuH/papercuts/compare/7962c4aa89b228559d674ffec9d5febdb92b9332...v0.1.0) (2026-12-11)
