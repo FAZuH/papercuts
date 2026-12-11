@@ -57,6 +57,12 @@ cycle across files).
   each resolved id has exactly one resolve event, final list count/status match.
 - `src/commands/add.rs` — `generated_secret_values_never_survive_redaction`,
   `runs = 200` (evidence redaction is a safety property, not just a feature).
+- `src/commands/mcp.rs` — three unit properties, `runs = 200` each:
+  `tokens_equal_holds_iff_tokens_identical` (digest equality iff identical tokens);
+  `authorization_accepted_iff_bearer_scheme_separator_and_exact_token`
+  (Bearer-CI scheme + separator + exact token via `tokens_equal`);
+  `load_auth_token_ok_iff_first_line_trimmed_at_least_16_chars` (valid UTF-8,
+  first line trimmed to ≥16 chars, no token leak into errors).
 
 ## Coverage record
 
@@ -66,11 +72,15 @@ cycle across files).
 | `thirty_agents_concurrent_add_resolve_never_lose_or_double_apply` (`tests/tear_concurrency.rs`) | `store::with_exclusive`/`with_shared`, `append_json`/`append_json_batch`/`append_bytes_with`, add/resolve decision-under-lock in `src/commands/add.rs` + `resolve.rs` | sync commit below |
 | `compute_id_*`, `parse_since_*` (`tests/tear_props.rs`) | `compute_id`, `parse_since` (`src/lib.rs`) | sync commit below |
 | secret redaction (`src/commands/add.rs`) | `redact_evidence` | sync commit below |
+| `tokens_equal_holds_iff_tokens_identical` (`src/commands/mcp.rs`) | `tokens_equal` (`src/commands/mcp.rs:251`) | `df194b05ed0648c5bfcfb5f82f89eef0b97b63b5` |
+| `authorization_accepted_iff_bearer_scheme_separator_and_exact_token` (`src/commands/mcp.rs`) | `bearer_credential`, `is_authorized` (`src/commands/mcp.rs:229`) | `df194b05ed0648c5bfcfb5f82f89eef0b97b63b5` |
+| `load_auth_token_ok_iff_first_line_trimmed_at_least_16_chars` (`src/commands/mcp.rs`) | `load_auth_token` (`src/commands/mcp.rs:118`) | `df194b05ed0648c5bfcfb5f82f89eef0b97b63b5` |
 
-Sync commit: `1cd9ebb8d986d0a6675452cf82209a1b223bb668` (MCP HTTP merge on
-main). Move it forward only after re-reading the covered code at the new
-commit and seeing the check pass there. If covered code changed since this
-commit, treat every pass as suspect until you re-confirm.
+Sync commit: `df194b05ed0648c5bfcfb5f82f89eef0b97b63b5` (tear auth properties +
+`bearer_credential` extraction on `test/mcp-auth-tear`). Move it forward only
+after re-reading the covered code at the new commit and seeing the check pass
+there. If covered code changed since this commit, treat every pass as suspect
+until you re-confirm.
 
 Able-to-fail proof (run at creation, 2026-12-11): a scratch last-wins mutation
 of `fold_bytes` made `fold_first_wins_and_resolve_anywhere` fail (exit 101),
@@ -78,17 +88,27 @@ shrunk to the 2-cut sequence `[Cut(pc_000000000001, "first", Minor),
 Cut(pc_000000000001, "conflicting payload", Blocker)]` with a `tpbt1_` replay
 token; reverting restored green. Re-run that break when the fold changes shape.
 
+Able-to-fail proof for the auth properties (run 2026-12-11): planted bugs each
+failed (exit 101), shrunk, replayed via `tpbt1_` token, then reverted green —
+8-char prefix compare in `tokens_equal` → `("aaaaaaaa", "aaaaaaaab")`;
+scheme-ignore in `bearer_credential` → `("a", "Basic a", false)`;
+byte-length (`token.len()`) in `load_auth_token` → `"aaaaaaééééé\n"` (11 chars,
+16 bytes). Re-run those breaks when the auth functions change shape.
+
 Not covered: fsync durability (documented best-effort), network-filesystem
 locking (documented unsupported), mid-write failure rollback in
 `append_bytes_with` (no tear model injects write errors), clock/timezone
-edges beyond `parse_since` math, MCP transport concurrency (the commands it
-drives are covered; the transports are covered by `verify-papercuts`).
+edges beyond `parse_since` math, MCP transport concurrency (auth header
+parsing and token-file loading are covered at unit level by the three
+`src/commands/mcp.rs` properties above; transport concurrency is not — the
+transports are covered by `verify-papercuts`).
 
 ## When a change touches verified code
 
 Touch list: `src/store.rs` (`fold_bytes`, lock helpers, `append_*`,
 `discover`), `compute_id`/`parse_since`, add/resolve decision flow, evidence
-redaction. On such a change:
+redaction, MCP auth (`tokens_equal`, `bearer_credential`/`is_authorized`,
+`load_auth_token` in `src/commands/mcp.rs`). On such a change:
 
 1. Run the checker above once before changing anything; record the result.
 2. Re-read the covered functions. If a step that was indivisible (one lock
