@@ -4,7 +4,7 @@ Machine-facing contract for agents working in this repo.
 
 ## What this is
 
-`papercuts` is a Rust CLI (clap 4 derive) that lets AI agents log friction into an append-only JSONL file. Agent-only tool: JSON envelopes on stdout, structured errors on stderr, stable exit codes. The normative contract is `docs/plans/2026-07-09-papercuts-design.md` (r3) — treat it as law; its Amendments sections record review provenance and deliberate deviations from the rust-agent-cli skill (exit 74 extension, diagnose-only doctor, no --quiet).
+`papercuts` is a Rust CLI (clap 4 derive) that lets AI agents log friction into an append-only JSONL file. Agent-only tool: JSON envelopes on stdout, structured errors on stderr, stable exit codes. The normative contract is the output of `papercuts schema` — treat it as law. Deliberate deviations from the rust-agent-cli skill: exit 74 extension, diagnose-only doctor, no --quiet.
 
 ## Build and gate
 
@@ -29,7 +29,7 @@ For focused Rust tests, `cargo test` accepts one positional filter: use one shar
 
 ## Invariants (do not break)
 
-- Global-only store: default path is PAPERCUTS_DATA_DIR/log.jsonl, else <data_dir>/papercuts/log.jsonl; PAPERCUTS_FILE and --file override. No project-local file, no -g flag (amendment to the design doc).
+- Global-only store: default path is PAPERCUTS_DATA_DIR/log.jsonl, else <data_dir>/papercuts/log.jsonl; PAPERCUTS_FILE and --file override. No project-local file, no -g flag.
 - Append-only: nothing rewrites the log file, ever. The only bytes added are appends (including the tear-healing `\n`).
 - stdout = data only, one envelope; stderr = errors only. `--format md` and `--format table` are the sole raw-output exceptions.
 - Deterministic: same input + `PAPERCUTS_NOW` → byte-identical output (non-TTY stdout; `--format table` widens its text column to a live terminal).
