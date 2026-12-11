@@ -248,7 +248,7 @@ fn render_age(ts: &str, now: Timestamp) -> String {
     let Ok(timestamp) = ts.parse::<Timestamp>() else {
         return "?".into();
     };
-    let seconds = (now - timestamp).get_seconds().max(0);
+    let seconds = (now - timestamp).as_secs().max(0);
     if seconds < TABLE_AGE_HOUR {
         format!("{}m", seconds / TABLE_AGE_MINUTE)
     } else if seconds < TABLE_AGE_DAY {
