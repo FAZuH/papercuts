@@ -24,6 +24,7 @@ fn command() -> Command {
     command
         .env("PAPERCUTS_NOW", NOW)
         .env_remove("PAPERCUTS_FILE")
+        .env_remove("PAPERCUTS_DATA_DIR")
         .env_remove("PAPERCUTS_AGENT")
         .env_remove("XDG_DATA_HOME")
         .env_remove("CLAUDECODE");
@@ -1971,47 +1972,73 @@ fn doctor_finding_counts(
 }
 
 #[test]
-fn discovery_precedence_virtual_empty_and_git_file_root() {
+fn discovery_precedence_virtual_empty_and_data_dir_env() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("repo");
     let nested = root.join("a/b");
     std::fs::create_dir_all(&nested).unwrap();
-    std::fs::write(root.join(".git"), "gitdir: elsewhere\n").unwrap();
+    std::fs::write(
+        root.join(".git"),
+        "gitdir: elsewhere
+",
+    )
+    .unwrap();
+    let data_home = temp.path().join("data");
+    let custom_dir = temp.path().join("custom");
     let env_file = temp.path().join("env.jsonl");
     let flag_file = temp.path().join("flag.jsonl");
+    let default_file = data_home.join("papercuts/log.jsonl");
 
-    let walk: SuccessEnvelope<AddData> = success(
-        &command()
+    let default_meta = |setup: &dyn Fn(&mut Command)| {
+        let mut cmd = command();
+        setup(&mut cmd);
+        let output = cmd
             .current_dir(&nested)
             .args(["add", "x", "--agent", "a", "--dry-run"])
             .output()
-            .unwrap(),
-    );
-    let canonical_root = root.canonicalize().unwrap();
+            .unwrap();
+        let out: SuccessEnvelope<AddData> = success(&output);
+        out.meta.file
+    };
     assert_eq!(
-        walk.meta.file.as_deref(),
-        Some(canonical_root.join(".papercuts.jsonl").to_str().unwrap())
+        default_meta(&|cmd| {
+            cmd.env("XDG_DATA_HOME", &data_home);
+        })
+        .as_deref(),
+        Some(default_file.to_str().unwrap()),
+        "inside a repo the default store is still the global data-dir file"
     );
-    let empty_env: SuccessEnvelope<AddData> = success(
+    assert_eq!(
+        default_meta(&|cmd| {
+            cmd.env("XDG_DATA_HOME", &data_home)
+                .env("PAPERCUTS_FILE", "")
+                .env("PAPERCUTS_DATA_DIR", "");
+        })
+        .as_deref(),
+        Some(default_file.to_str().unwrap()),
+        "empty env overrides are ignored"
+    );
+    assert_eq!(
+        default_meta(&|cmd| {
+            cmd.env("XDG_DATA_HOME", &data_home)
+                .env("PAPERCUTS_DATA_DIR", &custom_dir);
+        })
+        .as_deref(),
+        Some(custom_dir.join("log.jsonl").to_str().unwrap())
+    );
+    let env_wins: SuccessEnvelope<AddData> = success(
         &command()
             .current_dir(&nested)
-            .env("PAPERCUTS_FILE", "")
-            .args(["add", "x", "--agent", "a", "--dry-run"])
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(empty_env.meta.file, walk.meta.file);
-
-    let env: SuccessEnvelope<AddData> = success(
-        &command()
-            .current_dir(&nested)
+            .env("PAPERCUTS_DATA_DIR", &custom_dir)
             .env("PAPERCUTS_FILE", &env_file)
             .args(["add", "x", "--agent", "a", "--dry-run"])
             .output()
             .unwrap(),
     );
-    assert_eq!(env.meta.file.as_deref(), Some(env_file.to_str().unwrap()));
-
+    assert_eq!(
+        env_wins.meta.file.as_deref(),
+        Some(env_file.to_str().unwrap())
+    );
     let flag: SuccessEnvelope<AddData> = success(
         &command()
             .current_dir(&nested)
@@ -2023,9 +2050,19 @@ fn discovery_precedence_virtual_empty_and_git_file_root() {
             .unwrap(),
     );
     assert_eq!(flag.meta.file.as_deref(), Some(flag_file.to_str().unwrap()));
+    assert!(
+        !default_file.exists(),
+        "dry run must not create the default file"
+    );
 
-    let empty: SuccessEnvelope<ListData> =
-        success(&command().current_dir(&nested).arg("list").output().unwrap());
+    let empty: SuccessEnvelope<ListData> = success(
+        &command()
+            .current_dir(&nested)
+            .env("XDG_DATA_HOME", &data_home)
+            .arg("list")
+            .output()
+            .unwrap(),
+    );
     assert!(empty.data.items.is_empty());
     assert!(
         empty
@@ -2034,53 +2071,51 @@ fn discovery_precedence_virtual_empty_and_git_file_root() {
             .iter()
             .any(|warning| warning.contains("no papercuts file"))
     );
+    assert!(
+        !default_file.exists(),
+        "list must not create the default file"
+    );
 
-    if !temp_has_git_ancestor(&temp) {
-        let outside = temp.path().join("outside");
-        let home = temp.path().join("home");
-        std::fs::create_dir_all(&outside).unwrap();
-        let home_result: SuccessEnvelope<AddData> = success(
-            &command()
-                .current_dir(&outside)
-                .env("HOME", &home)
-                .args(["add", "x", "--agent", "a", "--dry-run"])
-                .output()
-                .unwrap(),
-        );
-        assert_eq!(
-            home_result.meta.file.as_deref(),
-            Some(home.join(".papercuts/log.jsonl").to_str().unwrap())
-        );
-        assert!(
-            !home.exists(),
-            "dry run must not create the home fallback directory"
-        );
-        let no_home = command()
-            .current_dir(&outside)
+    error(
+        &command()
+            .current_dir(&nested)
+            .env_remove("XDG_DATA_HOME")
             .env_remove("HOME")
             .arg("list")
             .output()
-            .unwrap();
-        error(&no_home, 78, "config_error");
-    } else {
-        eprintln!(
-            "skipping home-fallback assertions because the temporary directory is inside a git checkout"
-        );
-    }
+            .unwrap(),
+        78,
+        "config_error",
+    );
 }
 
 #[test]
-fn global_mode_precedence_semantics_and_isolation() {
+fn global_default_store_semantics_and_isolation() {
     let temp = TempDir::new().unwrap();
     let data_home = temp.path().join("data");
     let env_file = temp.path().join("env.jsonl");
     let global_log = data_home.join("papercuts/log.jsonl");
 
+    std::fs::write(&env_file, "").unwrap();
     let listed: SuccessEnvelope<ListData> = success(
         &command()
             .env("XDG_DATA_HOME", &data_home)
             .env("PAPERCUTS_FILE", &env_file)
-            .args(["-g", "list"])
+            .args(["list"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        listed.meta.file.as_deref(),
+        Some(env_file.to_str().unwrap()),
+        "PAPERCUTS_FILE overrides the system data dir"
+    );
+    assert!(listed.data.items.is_empty());
+
+    let listed: SuccessEnvelope<ListData> = success(
+        &command()
+            .env("XDG_DATA_HOME", &data_home)
+            .args(["list"])
             .output()
             .unwrap(),
     );
@@ -2088,7 +2123,6 @@ fn global_mode_precedence_semantics_and_isolation() {
         listed.meta.file.as_deref(),
         Some(global_log.to_str().unwrap())
     );
-    assert!(listed.data.items.is_empty());
     assert!(
         listed
             .meta
@@ -2098,17 +2132,14 @@ fn global_mode_precedence_semantics_and_isolation() {
     );
     assert!(!global_log.exists(), "list must not create the global file");
 
-    error(
-        &run(&["-g", "--file", "cuts.jsonl", "list"]),
-        2,
-        "invalid_argument",
-    );
+    error(&run(&["-g", "list"]), 2, "invalid_argument");
+    error(&run(&["--global", "list"]), 2, "invalid_argument");
 
     let repo_root = std::env::current_dir().unwrap();
     let added: SuccessEnvelope<AddData> = success(
         &command()
             .env("XDG_DATA_HOME", &data_home)
-            .args(["-g", "add", "global cut", "--agent", "tester"])
+            .args(["add", "global cut", "--agent", "tester"])
             .output()
             .unwrap(),
     );
@@ -2121,7 +2152,7 @@ fn global_mode_precedence_semantics_and_isolation() {
     let again: SuccessEnvelope<ListData> = success(
         &command()
             .env("XDG_DATA_HOME", &data_home)
-            .args(["-g", "list"])
+            .args(["list"])
             .output()
             .unwrap(),
     );
@@ -2131,7 +2162,7 @@ fn global_mode_precedence_semantics_and_isolation() {
     let doctor: SuccessEnvelope<DoctorData> = success(
         &command()
             .env("XDG_DATA_HOME", &data_home)
-            .args(["-g", "doctor"])
+            .args(["doctor"])
             .output()
             .unwrap(),
     );
@@ -2140,7 +2171,7 @@ fn global_mode_precedence_semantics_and_isolation() {
     error(
         &command()
             .env_remove("HOME")
-            .args(["-g", "list"])
+            .args(["list"])
             .output()
             .unwrap(),
         78,
@@ -2149,12 +2180,12 @@ fn global_mode_precedence_semantics_and_isolation() {
 }
 
 #[test]
-fn global_mode_relative_xdg_data_home_is_unresolvable() {
+fn global_default_relative_xdg_data_home_is_unresolvable() {
     error(
         &command()
             .env("XDG_DATA_HOME", "relative/path")
             .env_remove("HOME")
-            .args(["-g", "list"])
+            .args(["list"])
             .output()
             .unwrap(),
         78,
@@ -2426,13 +2457,16 @@ fn help_lists_subcommand_and_flag_descriptions() {
         "Mark one or more papercuts resolved",
         "Print the machine contract for self-orientation",
         "Validate the log file (diagnose-only)",
-        "Use the shared store in the system data dir instead of repo-local discovery",
     ] {
         assert!(
             help.contains(description),
             "root --help missing: {description}"
         );
     }
+    assert!(
+        !help.contains("--global"),
+        "root --help must not offer -g/--global"
+    );
     let add = String::from_utf8(run(&["add", "--help"]).stdout).unwrap();
     assert!(add.contains("reads from stdin"));
     assert!(add.contains("drives the severity-first sort"));
@@ -2469,14 +2503,23 @@ fn doctor_reports_gitignored_finding() {
     );
     std::fs::write(repo.join(".gitignore"), ".papercuts.jsonl\n").unwrap();
 
+    let log = repo.join(".papercuts.jsonl");
     let output = command()
         .current_dir(&repo)
+        .arg("--file")
+        .arg(&log)
         .args(["add", "gitignored cut", "--agent", "a"])
         .output()
         .unwrap();
     success::<AddData>(&output);
 
-    let doctor_output = command().current_dir(&repo).arg("doctor").output().unwrap();
+    let doctor_output = command()
+        .current_dir(&repo)
+        .arg("--file")
+        .arg(&log)
+        .arg("doctor")
+        .output()
+        .unwrap();
     assert_eq!(doctor_output.status.code(), Some(1));
     assert!(doctor_output.stderr.is_empty());
     let doctor: SuccessEnvelope<DoctorData> =

@@ -27,15 +27,15 @@ pub fn contract(target: SchemaTarget) -> Value {
                 "schema": {"positional":"all|record|error|exit-codes; default all","read_only":true,"appends":false,"destructive":false},
                 "doctor": {"flags":{},"output":"{healthy,findings,checked_lines}","exit_codes":{"0":"healthy","1":"findings"},"read_only":true,"appends":false,"destructive":false}
             },
-            "global_flags": ["--file <PATH>","--pretty","-g, --global"],
+            "global_flags": ["--file <PATH>","--pretty"],
             "env": {
-                "PAPERCUTS_FILE":"log-file override",
+                "PAPERCUTS_FILE":"log-file override","PAPERCUTS_DATA_DIR":"directory holding log.jsonl; overrides the system data dir",
                 "PAPERCUTS_AGENT":"agent-name fallback",
                 "PAPERCUTS_NOW":"full RFC3339 clock override"
             },
             "records": records,
             "id": {"prefix":"pc_","hex_digits":12,"hash":"SHA-256 first 6 bytes","fields_in_order":["ts","agent","text","severity","sorted tags joined with comma"],"encoding":"u32 little-endian UTF-8 byte length before each field"},
-            "discovery": ["--file","-g: shared store at <data_dir>/papercuts/log.jsonl; conflicts with --file; beats PAPERCUTS_FILE; missing file is a virtual empty state","PAPERCUTS_FILE","nearest .git directory or file then <root>/.papercuts.jsonl","$HOME/.papercuts/log.jsonl"],
+            "discovery": ["--file PATH","PAPERCUTS_FILE","PAPERCUTS_DATA_DIR/log.jsonl","<data_dir>/papercuts/log.jsonl (system data dir); missing file is a virtual empty state"],
             "errors": errors,
             "exit_codes": exit_codes,
             "storage": {"format":"append-only JSONL","locking":"local filesystems only; 50 retries x 100ms","durability":"best effort; no fsync per append"}

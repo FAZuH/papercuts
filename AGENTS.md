@@ -29,6 +29,7 @@ For focused Rust tests, `cargo test` accepts one positional filter: use one shar
 
 ## Invariants (do not break)
 
+- Global-only store: default path is PAPERCUTS_DATA_DIR/log.jsonl, else <data_dir>/papercuts/log.jsonl; PAPERCUTS_FILE and --file override. No project-local file, no -g flag (amendment to the design doc).
 - Append-only: nothing rewrites the log file, ever. The only bytes added are appends (including the tear-healing `\n`).
 - stdout = data only, one envelope; stderr = errors only. `--format md` and `--format table` are the sole raw-output exceptions.
 - Deterministic: same input + `PAPERCUTS_NOW` → byte-identical output (non-TTY stdout; `--format table` widens its text column to a live terminal).

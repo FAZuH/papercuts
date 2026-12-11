@@ -22,7 +22,6 @@ pub struct ResolveManyData {
 pub fn run(
     args: ResolveArgs,
     file: Option<PathBuf>,
-    global: bool,
     pretty: bool,
     now: Timestamp,
 ) -> AppResult<i32> {
@@ -31,7 +30,7 @@ pub fn run(
         .iter()
         .map(|id| normalize_prefix(id))
         .collect::<AppResult<_>>()?;
-    let resolved = store::discover(file, global)?;
+    let resolved = store::discover(file)?;
     if args
         .agent
         .as_deref()

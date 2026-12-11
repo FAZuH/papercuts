@@ -16,14 +16,8 @@ pub struct ListData {
     pub truncated: bool,
 }
 
-pub fn run(
-    args: ListArgs,
-    file: Option<PathBuf>,
-    global: bool,
-    pretty: bool,
-    now: Timestamp,
-) -> AppResult<i32> {
-    let resolved = store::discover(file, global)?;
+pub fn run(args: ListArgs, file: Option<PathBuf>, pretty: bool, now: Timestamp) -> AppResult<i32> {
+    let resolved = store::discover(file)?;
     let mut warnings = Vec::new();
     let folded = match store::with_shared(&resolved.path, |log| {
         let bytes = store::read_bytes(log, &resolved.path)?;
@@ -34,7 +28,7 @@ pub fn run(
             if resolved.explicit {
                 return Err(AppError::not_found(
                     format!("papercuts file not found: {}", resolved.path.display()),
-                    "Pass an existing --file PATH or run `papercuts add` to create a discovered default file.",
+                    "Pass an existing --file PATH or run `papercuts add` to create the default global file.",
                 ));
             }
             warnings.push("no papercuts file yet; papercuts add creates it".into());

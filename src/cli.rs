@@ -23,15 +23,6 @@ pub struct Cli {
     pub file: Option<PathBuf>,
 
     #[arg(
-        short = 'g',
-        long,
-        global = true,
-        conflicts_with = "file",
-        help = "Use the shared store in the system data dir instead of repo-local discovery"
-    )]
-    pub global: bool,
-
-    #[arg(
         long,
         global = true,
         help = "Pretty-print JSON output; no-op for raw formats"
