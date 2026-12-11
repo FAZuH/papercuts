@@ -209,3 +209,79 @@ fn fold_never_panics_on_arbitrary_bytes_and_ids_stay_unique() {
     })
     .check();
 }
+
+#[tear_pbt::test(runs = 200)]
+fn fold_warning_counts_match_generated_anomalies() {
+    let events = r#gen::vec(
+        r#gen::constant_from([
+            Ev::Cut(ID1, "first", Severity::Minor),
+            Ev::Cut(ID1, "conflicting payload", Severity::Blocker),
+            Ev::Cut(ID2, "second", Severity::Major),
+            Ev::Cut(ID3, "third", Severity::Minor),
+            Ev::Resolve(ID1),
+            Ev::Resolve(ID2),
+            Ev::Resolve(ORPHAN),
+            Ev::Malformed,
+            Ev::Unknown,
+        ]),
+        0..=12,
+    );
+    property(
+        r#gen::tuple((events, r#gen::bool())),
+        |_cx, (events, torn)| {
+            let effective: &[Ev] = if torn && !events.is_empty() {
+                &events[..events.len() - 1]
+            } else {
+                &events[..]
+            };
+            let mut cut_ids: HashSet<&str> = HashSet::new();
+            let mut resolve_ids: HashSet<&str> = HashSet::new();
+            let (mut malformed, mut unknown, mut dup_cuts, mut dup_resolves) = (0, 0, 0, 0);
+            for ev in effective {
+                match ev {
+                    Ev::Cut(id, _, _) => {
+                        if !cut_ids.insert(id) {
+                            dup_cuts += 1;
+                        }
+                    }
+                    Ev::Resolve(id) => {
+                        if !resolve_ids.insert(id) {
+                            dup_resolves += 1;
+                        }
+                    }
+                    Ev::Malformed => malformed += 1,
+                    Ev::Unknown => unknown += 1,
+                }
+            }
+            let orphans = resolve_ids.difference(&cut_ids).count();
+            let torn_count = if torn && !events.is_empty() { 1 } else { 0 };
+            let mut expected: Vec<String> = Vec::new();
+            for (count, label) in [
+                (torn_count, "torn final line"),
+                (malformed, "malformed line"),
+                (unknown, "unknown event"),
+                (dup_cuts, "duplicate cut"),
+                (dup_resolves, "duplicate resolve"),
+                (orphans, "orphan resolve"),
+            ] {
+                if count > 0 {
+                    expected.push(format!(
+                        "skipped {count} {label}{}",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+            let mut bytes = events.iter().map(ev_line).collect::<Vec<_>>().join("\n");
+            if !torn && !bytes.is_empty() {
+                bytes.push('\n');
+            }
+            let folded = fold_bytes(bytes.as_bytes());
+            prop_assert_eq!(
+                folded.warnings,
+                expected,
+                "warning counts; bytes: {bytes:?}"
+            );
+        },
+    )
+    .check();
+}

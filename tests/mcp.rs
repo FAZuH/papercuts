@@ -199,3 +199,64 @@ fn mcp_malformed_line_is_a_parse_error_not_a_crash() {
     assert_eq!(responses[0]["id"], Value::Null);
     assert_eq!(responses[1]["id"], 7);
 }
+
+#[tear_pbt::test(runs = 60)]
+fn mcp_generated_sequences_answer_exactly_the_request_ids() {
+    use tear_pbt::prelude::*;
+    let codes = r#gen::vec(r#gen::u8_range(0..=4), 0..=8);
+    property(codes, |_cx, codes| {
+        let mut requests: Vec<Value> = Vec::new();
+        let mut expected_ids: Vec<i64> = Vec::new();
+        for (index, code) in codes.iter().enumerate() {
+            let id = (index + 1) as i64;
+            match code {
+                0 => {
+                    requests.push(
+                        json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+                    );
+                    expected_ids.push(id);
+                }
+                1 => {
+                    requests.push(json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}));
+                    expected_ids.push(id);
+                }
+                2 => {
+                    requests.push(json!({"jsonrpc":"2.0","id":id,"method":"ping"}));
+                    expected_ids.push(id);
+                }
+                3 => {
+                    requests.push(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"papercuts_list","arguments":{}}}));
+                    expected_ids.push(id);
+                }
+                _ => {
+                    requests.push(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+                }
+            }
+        }
+        let temp = TempDir::new().unwrap();
+        let responses = run_server(&temp, &requests);
+        prop_assert_eq!(
+            responses.len(),
+            expected_ids.len(),
+            "codes {codes:?} produced {} responses, want {}",
+            responses.len(),
+            expected_ids.len()
+        );
+        let mut got_ids: Vec<i64> = responses
+            .iter()
+            .map(|response| response["id"].as_i64().unwrap())
+            .collect();
+        got_ids.sort();
+        let mut want_ids = expected_ids.clone();
+        want_ids.sort();
+        prop_assert_eq!(got_ids, want_ids, "codes {codes:?}");
+        for response in &responses {
+            prop_assert_eq!(
+                response["jsonrpc"],
+                json!("2.0"),
+                "response for codes {codes:?}"
+            );
+        }
+    })
+    .check();
+}

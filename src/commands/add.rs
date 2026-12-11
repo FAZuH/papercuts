@@ -682,4 +682,29 @@ mod tests {
         assert!(!output.contains(value));
         assert!(!output.contains(header));
     }
+    #[tear_pbt::test(runs = 200)]
+    fn generated_secret_values_never_survive_redaction() {
+        use tear_pbt::prelude::*;
+        let secrets = r#gen::constant_from([
+            "hunter2hunter",
+            "correcthorsebattery",
+            "letmein12345678",
+            "samplevalue99",
+        ]);
+        let templates = r#gen::tuple((r#gen::u32_range(0..=3), secrets));
+        property(templates, |_cx, (kind, secret)| {
+            let input = match kind {
+                0 => format!("tool failed password={secret} retry"),
+                1 => format!("header Authorization: Bearer {secret} end"),
+                2 => format!("\"api_key\":\"{secret}\""),
+                _ => format!("request --token {secret} --verbose"),
+            };
+            let output = redact_evidence(&input);
+            prop_assert!(
+                !output.contains(secret),
+                "secret survived redaction: {input:?} -> {output:?}"
+            );
+        })
+        .check();
+    }
 }
