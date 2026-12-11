@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0] - 2026-12-11
+
+### Added
+
+- MCP server (`papercuts mcp`): tools for add/list/resolve/doctor/schema plus contract/log resources over stdio.
+- `PAPERCUTS_DATA_DIR` env var: directory holding `log.jsonl`, overriding the system data dir.
+
+### Changed
+
+- Store is global-only: default log is `<data_dir>/papercuts/log.jsonl` for every repo (breaking: no per-repo `.papercuts.jsonl` discovery).
+- Dependencies updated to latest releases (jiff 1, sha2 0.11, dirs 7, clap 4.6, serde 1.0.230).
+
+### Removed
+
+- `-g`/`--global` flag (the store is always global).
+- Tracked per-repo `.papercuts.jsonl` file (name gitignored).
+
 ## [0.2.0] - 2026-07-16
 
 ### Added
@@ -25,6 +42,3 @@
 ## [0.1.0] - 2026-07-10
 
 - Initial release.
-
-[0.2.0]: https://github.com/treygoff24/papercuts/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/treygoff24/papercuts/releases/tag/v0.1.0
