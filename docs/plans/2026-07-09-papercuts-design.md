@@ -12,7 +12,7 @@ Why a CLI and not an MCP server or harness feature: every agent harness (Claude 
 
 ## External contract
 
-Binary and crate: `papercuts` (crates.io name verified free 2026-07-09; bare `papercut` is taken by an image tool). Repo: `treygoff24/papercuts`. License: MIT.
+Binary and crate: `papercuts` (crates.io name verified free 2026-07-09; bare `papercut` is taken by an image tool). Repo: `FAZuH/papercuts`. License: MIT.
 
 ### Commands
 
@@ -161,7 +161,7 @@ Nothing else. No tokio, no color crates, no config-file crate, no git library.
 
 ## Distribution / ship plan
 
-- Public GitHub repo `treygoff24/papercuts`, README written for two audiences: the human installing it, and the agent using it (an AGENTS.md-ready snippet to paste into any repo's agent instructions).
+- GitHub repo `FAZuH/papercuts`, README written for two audiences: the human installing it, and the agent using it (an AGENTS.md-ready snippet to paste into any repo's agent instructions).
 - `cargo install papercuts` as the v0.1.0 install path; `cargo publish` at ship.
 - cargo-dist/homebrew/curl-installer deferred to a follow-up release (lens playbook exists; not v0.1 scope).
 
