@@ -234,12 +234,18 @@ fn is_authorized(request: &tiny_http::Request, expected: &str) -> bool {
     else {
         return false;
     };
-    let value = header.value.as_str().trim();
-    let Some(separator) = value.find(|c: char| c.is_whitespace()) else {
-        return false;
-    };
+    bearer_credential(header.value.as_str()).is_some_and(|token| tokens_equal(token, expected))
+}
+
+fn bearer_credential(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let separator = value.find(|c: char| c.is_whitespace())?;
     let (scheme, token) = value.split_at(separator);
-    scheme.eq_ignore_ascii_case("Bearer") && tokens_equal(token.trim(), expected)
+    if scheme.eq_ignore_ascii_case("Bearer") {
+        Some(token.trim())
+    } else {
+        None
+    }
 }
 
 fn tokens_equal(left: &str, right: &str) -> bool {
@@ -758,5 +764,182 @@ mod tests {
         let mapped = bind_error(plain, &addr);
         assert_eq!(mapped.code, "io_error");
         assert_eq!(mapped.exit_code, 74);
+    }
+
+    #[tear_pbt::test(runs = 200)]
+    fn tokens_equal_holds_iff_tokens_identical() {
+        use tear_pbt::prelude::*;
+
+        let alphabet = ['a', 'b', '0', '1'];
+        let token = r#gen::vec(r#gen::constant_from(alphabet), 0..=20)
+            .map(|chars| chars.into_iter().collect::<String>());
+        let pair = r#gen::tuple((
+            token,
+            r#gen::u32_range(0..=3),
+            r#gen::u32_range(0..=20),
+            r#gen::constant_from(alphabet),
+        ))
+        .map(|(a, kind, position, replacement)| {
+            let different = |c: char| if c == 'a' { 'b' } else { 'a' };
+            let b = match kind {
+                0 => a.clone(),
+                1 => {
+                    let mut b = a.clone();
+                    if b.is_empty() {
+                        b.push(replacement);
+                    } else {
+                        let index = (position as usize) % b.len();
+                        let original = b.chars().nth(index).unwrap();
+                        let changed = if original == replacement {
+                            different(replacement)
+                        } else {
+                            replacement
+                        };
+                        b.replace_range(index..index + 1, &changed.to_string());
+                    }
+                    b
+                }
+                2 => {
+                    let mut b = a.clone();
+                    while b.len() < 9 {
+                        b.push('a');
+                    }
+                    let last = b.len() - 1;
+                    let original = b.chars().nth(last).unwrap();
+                    b.replace_range(last..last + 1, &different(original).to_string());
+                    b
+                }
+                _ => {
+                    let mut b = a.clone();
+                    while b.len() < 8 {
+                        b.push('a');
+                    }
+                    b.push(replacement);
+                    b
+                }
+            };
+            (a, b)
+        });
+        property(pair, |_cx, (a, b)| {
+            prop_assert_eq!(tokens_equal(&a, &b), a == b, "a={a:?} b={b:?}");
+        })
+        .check();
+    }
+
+    #[tear_pbt::test(runs = 200)]
+    fn authorization_accepted_iff_bearer_scheme_separator_and_exact_token() {
+        use tear_pbt::prelude::*;
+
+        let alphabet = ['a', 'b', '0', '1'];
+        let expected_token = r#gen::vec(r#gen::constant_from(alphabet), 1..=8)
+            .map(|chars| chars.into_iter().collect::<String>());
+        let header_case = r#gen::tuple((
+            expected_token,
+            r#gen::constant_from(["Bearer", "bearer", "BEARER", "Basic", "Bear", ""]),
+            r#gen::constant_from([" ", "  ", "\t", ""]),
+            r#gen::u32_range(0..=6),
+            r#gen::u32_range(0..=8),
+        ))
+        .map(|(expected, scheme, separator, kind, position)| {
+            let credential = match kind {
+                0 => expected.clone(),
+                1 => "wrong-token".to_string(),
+                2 => format!("{expected}x"),
+                3 => expected.chars().take(expected.len() - 1).collect(),
+                4 => format!("{expected} "),
+                5 => String::new(),
+                _ => {
+                    let index = (position as usize) % expected.len();
+                    let original = expected.chars().nth(index).unwrap();
+                    let changed = if original == 'a' { 'b' } else { 'a' };
+                    let mut credential = expected.clone();
+                    credential.replace_range(index..index + 1, &changed.to_string());
+                    credential
+                }
+            };
+            let header = format!("{scheme}{separator}{credential}");
+            let want = scheme.eq_ignore_ascii_case("Bearer")
+                && !separator.is_empty()
+                && credential.trim() == expected.as_str();
+            (expected, header, want)
+        });
+        property(header_case, |_cx, (expected, header, want)| {
+            let accepted =
+                bearer_credential(&header).is_some_and(|token| tokens_equal(token, &expected));
+            prop_assert_eq!(accepted, want, "expected={expected:?} header={header:?}");
+        })
+        .check();
+    }
+
+    #[tear_pbt::test(runs = 200)]
+    fn load_auth_token_ok_iff_first_line_trimmed_at_least_16_chars() {
+        use tear_pbt::prelude::*;
+
+        let token_alphabet = ['a', 'b', '0', '1', '\u{e9}', '\u{fc}'];
+        let token_pool = r#gen::vec(r#gen::constant_from(token_alphabet), 0..=20);
+        let second_line_pool =
+            r#gen::vec(r#gen::constant_from(['z', '9', '\u{e9}', '\u{fc}']), 0..=24);
+        let file_case = r#gen::tuple((
+            token_pool,
+            r#gen::constant_from([0, 1, 8, 14, 15, 15, 16, 16, 17, 17, 20]),
+            r#gen::constant_from(["", " ", "  ", "\t", " \t "]),
+            r#gen::constant_from(["", " ", "  ", "\t"]),
+            r#gen::u32_range(0..=3),
+            second_line_pool,
+            r#gen::u32_range(0..=9),
+        ))
+        .map(
+            |(pool, length, leading, trailing, ending, second, invalid)| {
+                let token: String = pool.iter().take(length).collect();
+                let second_line: String = second.into_iter().collect();
+                let mut content = format!("{leading}{token}{trailing}").into_bytes();
+                match ending {
+                    0 => {
+                        content.push(b'\n');
+                        content.extend(second_line.as_bytes());
+                    }
+                    1 => {
+                        content.extend(b"\r\n");
+                        content.extend(second_line.as_bytes());
+                    }
+                    2 => {}
+                    _ => content.push(b'\n'),
+                }
+                match invalid {
+                    1 => content.extend([0xFF, 0xFE]),
+                    2 => content.insert(0, 0xFF),
+                    _ => {}
+                }
+                let trimmed_first = std::str::from_utf8(&content)
+                    .ok()
+                    .map(|text| text.lines().next().unwrap_or("").trim().to_owned());
+                let expected_ok = trimmed_first
+                    .clone()
+                    .filter(|trimmed| trimmed.chars().count() >= 16);
+                let leak_token = trimmed_first.filter(|trimmed| trimmed.chars().count() >= 8);
+                (content, expected_ok, leak_token)
+            },
+        );
+        property(file_case, |_cx, (content, expected_ok, leak_token)| {
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(temp.path(), &content).unwrap();
+            let result = load_auth_token(temp.path());
+            let actual_ok = result.as_ref().ok().cloned();
+            prop_assert_eq!(
+                actual_ok.as_ref(),
+                expected_ok.as_ref(),
+                "content={content:?}"
+            );
+            if let Err(error) = &result
+                && let Some(leak) = &leak_token
+            {
+                let rendered = format!("{} {} {:?}", error.message, error.details, error);
+                prop_assert!(
+                    !rendered.contains(leak.as_str()),
+                    "trimmed token leaked into error rendering for content={content:?}: {rendered:?}"
+                );
+            }
+        })
+        .check();
     }
 }
