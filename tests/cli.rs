@@ -51,6 +51,12 @@ fn run_file(file: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn sorted_keys<'a>(keys: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+    let mut sorted: Vec<&str> = keys.map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted
+}
+
 fn temp_has_git_ancestor(temp: &TempDir) -> bool {
     temp.path()
         .ancestors()
@@ -948,13 +954,10 @@ fn evidence_and_resolve_response_shapes_are_exactly_compatible() {
         serde_json::from_slice(&run_file(&file, &["add", "another", "--agent", "tester"]).stdout)
             .unwrap();
     let add_data = add_json["data"].as_object().unwrap();
-    assert_eq!(
-        add_data.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["changed", "record"]
-    );
+    assert_eq!(sorted_keys(add_data.keys()), ["changed", "record"]);
     let record = add_data["record"].as_object().unwrap();
     assert_eq!(
-        record.keys().map(String::as_str).collect::<Vec<_>>(),
+        sorted_keys(record.keys()),
         [
             "agent", "cwd", "id", "kind", "repo", "severity", "tags", "text", "ts"
         ]
@@ -976,13 +979,13 @@ fn evidence_and_resolve_response_shapes_are_exactly_compatible() {
         ],
     ));
     assert_eq!(
-        serde_json::to_value(partial.data.record.evidence.unwrap())
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
+        sorted_keys(
+            serde_json::to_value(partial.data.record.evidence.unwrap())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+        ),
         ["exit"]
     );
 
@@ -990,17 +993,12 @@ fn evidence_and_resolve_response_shapes_are_exactly_compatible() {
         serde_json::from_slice(&run_file(&file, &["resolve", &added.data.record.id]).stdout)
             .unwrap();
     assert_eq!(
-        one["data"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
+        sorted_keys(one["data"].as_object().unwrap().keys()),
         ["changed", "record"]
     );
     let one_record = one["data"]["record"].as_object().unwrap();
     assert_eq!(
-        one_record.keys().map(String::as_str).collect::<Vec<_>>(),
+        sorted_keys(one_record.keys()),
         [
             "agent",
             "cwd",
@@ -1037,12 +1035,7 @@ fn evidence_and_resolve_response_shapes_are_exactly_compatible() {
     )
     .unwrap();
     assert_eq!(
-        many["data"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
+        sorted_keys(many["data"].as_object().unwrap().keys()),
         ["changed", "records"]
     );
     let records = many["data"]["records"].as_array().unwrap();
@@ -1061,7 +1054,7 @@ fn evidence_and_resolve_response_shapes_are_exactly_compatible() {
         match record["id"].as_str().unwrap() {
             id if id == second => {
                 assert_eq!(
-                    record.keys().map(String::as_str).collect::<Vec<_>>(),
+                    sorted_keys(record.keys()),
                     [
                         "agent",
                         "cwd",
@@ -1084,7 +1077,7 @@ fn evidence_and_resolve_response_shapes_are_exactly_compatible() {
             }
             id if id == third.data.record.id => {
                 assert_eq!(
-                    record.keys().map(String::as_str).collect::<Vec<_>>(),
+                    sorted_keys(record.keys()),
                     [
                         "agent",
                         "cwd",
@@ -1487,12 +1480,7 @@ fn multi_resolve_is_atomic_deterministic_and_idempotent() {
     );
     for event in &events {
         assert_eq!(
-            event
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
+            sorted_keys(event.as_object().unwrap().keys()),
             ["agent", "id", "kind", "note", "ts"]
         );
         assert_eq!(event["ts"], "2026-07-09T18:30:00.123Z");

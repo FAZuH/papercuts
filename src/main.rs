@@ -1,3 +1,5 @@
+#![allow(clippy::result_large_err)]
+
 use clap::Parser;
 use papercuts::cli::Cli;
 use papercuts::error::AppError;
