@@ -1,44 +1,32 @@
-# Changelog
+## 0.1.0 (2026-12-11)
 
-## [0.3.0] - 2026-12-11
 
-### Added
+### Features
 
-- MCP server (`papercuts mcp`): tools for add/list/resolve/doctor/schema plus contract/log resources over stdio.
-- `PAPERCUTS_DATA_DIR` env var: directory holding `log.jsonl`, overriding the system data dir.
+* add evidence-aware papercuts workflows ([7cb78bf](https://github.com/FAZuH/papercuts/commit/7cb78bf28c1c1eb5f02f3f3c22352a4af51352f4))
+* add help descriptions to all commands and flags ([c37eada](https://github.com/FAZuH/papercuts/commit/c37eadaeaf354094ff00d222c88d536346235e69))
+* add help descriptions to all commands and flags ([f2e691e](https://github.com/FAZuH/papercuts/commit/f2e691efffb8f1f631e943cecb6ae6ed266ffaf5))
+* add MCP server over stdio ([e0a17d0](https://github.com/FAZuH/papercuts/commit/e0a17d096419b2595432f3538d7f5773ca0febf8))
+* add remediation disposition gate ([7962c4a](https://github.com/FAZuH/papercuts/commit/7962c4aa89b228559d674ffec9d5febdb92b9332))
+* close Claude shell migration ([2aa4345](https://github.com/FAZuH/papercuts/commit/2aa4345ba60908f48afe32fea04c12384eb0d116))
+* global mode via -g/--global pointing at a shared data-dir log ([8ffb247](https://github.com/FAZuH/papercuts/commit/8ffb24749f488a7642bd40cf7d4cb672bf18ba3d))
+* list --format table for human terminal scanning ([545c144](https://github.com/FAZuH/papercuts/commit/545c1443f712059efac7234f7a739d9b8acaf2f5))
+* make the store global-only ([2ce8d8c](https://github.com/FAZuH/papercuts/commit/2ce8d8c53718d9f755f22bbbc5a542f6361d6b00))
 
-### Changed
 
-- Store is global-only: default log is `<data_dir>/papercuts/log.jsonl` for every repo (breaking: no per-repo `.papercuts.jsonl` discovery).
-- Dependencies updated to latest releases (jiff 1, sha2 0.11, dirs 7, clap 4.6, serde 1.0.230).
+### Bug Fixes
 
-### Removed
+* balance credential and path redaction ([f154d04](https://github.com/FAZuH/papercuts/commit/f154d04fdfe13968ea7f0c32bbfa4c0ff143e625))
+* close evidence redaction gaps ([d16ffaf](https://github.com/FAZuH/papercuts/commit/d16ffaf6e015a0210204a736e994fd142b3e53b2))
+* close papercuts redaction edge cases ([5513f90](https://github.com/FAZuH/papercuts/commit/5513f906429663b71e5f7a1a295ba3459e6a8b60))
+* close Wave 2 parser and rollback gaps ([c0c226d](https://github.com/FAZuH/papercuts/commit/c0c226d122e1f81bda3b77d5093c0c840c5ca5ad))
+* complete papercuts evidence hardening ([d6e2ba3](https://github.com/FAZuH/papercuts/commit/d6e2ba3937d152aafc672de84cc5ef9ab606d11f))
+* finish Wave 2 compatibility edges ([1efca6f](https://github.com/FAZuH/papercuts/commit/1efca6f03d91ed8104def1dca2cb8be99c7a0af9))
+* harden agent shell migration ([0c9a46a](https://github.com/FAZuH/papercuts/commit/0c9a46a3c5e67ba06a8a8e8cfe32d88c0a9aebec))
+* harden lowercase credential redaction ([d4297c3](https://github.com/FAZuH/papercuts/commit/d4297c3f218f4c64dfbcff20f547f885ec7dd794))
+* harden papercuts evidence handling ([c04056a](https://github.com/FAZuH/papercuts/commit/c04056a7ec91647074f96124f8af1226cd941193))
+* isolate agent PATH sanitization ([a8f687d](https://github.com/FAZuH/papercuts/commit/a8f687dda30cbbdeb9dda91faf046eb984fefbbc))
+* make manifest state gates falsifiable ([470fbec](https://github.com/FAZuH/papercuts/commit/470fbecbe4487396a16ad091a60dc9cc3097bae1))
+* normalize agent shell PATH and aliases ([c629aca](https://github.com/FAZuH/papercuts/commit/c629acaef6a015520c354fb2dbacfaf5bb1be1b2))
+* redact all authorization credential forms ([f108f7d](https://github.com/FAZuH/papercuts/commit/f108f7d1a7a3eb1aa4512cc01d77601c2436bbbc))
 
-- `-g`/`--global` flag (the store is always global).
-- Tracked per-repo `.papercuts.jsonl` file (name gitignored).
-
-## [0.2.0] - 2026-07-16
-
-### Added
-
-- Attach bounded evidence to `add` with `--cmd`, `--exit`, `--stderr-file`, and `--evidence`.
-- Resolve multiple IDs or unique prefixes atomically in one `resolve` command.
-
-### Changed
-
-- Redact common credential assignments, authorization values, high-entropy tokens, and URL userinfo before evidence is returned or stored. Redaction remains best-effort.
-- Reject non-regular, non-UTF-8, and larger-than-1-MiB stderr inputs; truncate sanitized stored stderr to 4096 UTF-8 bytes.
-- Preserve the single-ID resolve response while returning sorted, deduplicated records for multi-ID resolves and warnings for already-resolved IDs.
-- Expand `schema` with the evidence record and multi-ID resolve contracts.
-- Expand doctor/fold test coverage for malformed records, duplicate cuts, ID conflicts, orphan resolves, conflict markers, torn lines, and append recovery.
-- Limit the published crate to source, tests, and release documentation.
-
-### Fixed
-
-- Roll back failed batch appends so partial multi-resolve writes do not corrupt the append-only log.
-- Accept leading-hyphen values for evidence and resolution notes without swallowing later options.
-- Preserve paths and URLs during best-effort credential redaction while covering token-only URL userinfo and lowercase compound credential keys.
-
-## [0.1.0] - 2026-07-10
-
-- Initial release.
