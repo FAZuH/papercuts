@@ -19,6 +19,11 @@ All four must pass before any commit. Run the test suite 5x when touching store.
 
 For focused Rust tests, `cargo test` accepts one positional filter: use one shared substring or separate invocations. Report-generation transforms must pass verbatim replacement text to `re.sub`/`re.subn` through a callable such as `lambda _: replacement`; use `seen.update(tokens)` or `seen |= tokens` for a Python set union, never `set.add(other_set)`.
 
+## Verification skills (control)
+
+- Live lane: `.opencode/skills/verify-papercuts/` (skill `verify-papercuts`) is this repo's `control-cli` — drive the real binary/MCP to prove behavior via its `features/` map. Load it whenever a playbook names a control skill.
+- Formal lane: `.opencode/skills/verify-papercuts-formal/` (skill `verify-papercuts-formal`) — tear-pbt model properties for fold/lock/append in `store.rs`; required reading before changing covered code.
+
 ## Layout
 
 - `src/store.rs` — file discovery, locking (bounded try_lock → exit 75), append (write_all + tear-heal + rollback), the normative fold. The riskiest file; change with care and tests.
