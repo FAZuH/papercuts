@@ -1,15 +1,22 @@
 use std::io::BufRead;
+use std::io::Read;
 use std::io::Write;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::Severity;
 use crate::cli::AddArgs;
 use crate::cli::ListArgs;
+use crate::cli::McpArgs;
 use crate::cli::OutputFormat;
 use crate::cli::ResolveArgs;
 use crate::cli::SchemaTarget;
@@ -30,7 +37,20 @@ use crate::store;
 
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub fn run(file: Option<PathBuf>) -> AppResult<i32> {
+pub fn run(file: Option<PathBuf>, args: McpArgs) -> AppResult<i32> {
+    if !args.http {
+        if args.bind.is_some() || args.auth_token_file.is_some() {
+            return Err(AppError::config(
+                "--bind and --auth-token-file require --http",
+                "Pass --http with those flags, or remove them to use stdio.",
+            ));
+        }
+        return run_stdio(file);
+    }
+    run_http(file, args)
+}
+
+fn run_stdio(file: Option<PathBuf>) -> AppResult<i32> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     for line in stdin.lock().lines() {
@@ -47,6 +67,200 @@ pub fn run(file: Option<PathBuf>) -> AppResult<i32> {
         }
     }
     Ok(0)
+}
+
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+fn run_http(file: Option<PathBuf>, args: McpArgs) -> AppResult<i32> {
+    let bind_addr = args
+        .bind
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787));
+    let token_path = args.auth_token_file.or_else(env_auth_token_path);
+    let token = match token_path.as_deref() {
+        Some(path) => Some(load_auth_token(path)?),
+        None => None,
+    };
+    if token.is_none() && !bind_addr.ip().is_loopback() {
+        return Err(AppError::config(
+            format!("refusing non-loopback HTTP bind {bind_addr} without an auth token"),
+            "Bind a loopback address, or pass --auth-token-file PATH or set PAPERCUTS_AUTH_TOKEN_FILE.",
+        ));
+    }
+    let server =
+        tiny_http::Server::http(bind_addr).map_err(|error| bind_error(error, &bind_addr))?;
+    let bound = server.server_addr().to_ip().unwrap_or(bind_addr);
+    eprintln!("papercuts mcp http listening on http://{bound}/mcp");
+    for request in server.incoming_requests() {
+        handle_http_request(request, &file, token.as_deref());
+    }
+    Ok(0)
+}
+
+fn bind_error(error: Box<dyn std::error::Error + Send + Sync>, addr: &SocketAddr) -> AppError {
+    let addr_string = addr.to_string();
+    let path = Path::new(&addr_string);
+    match error.downcast::<std::io::Error>() {
+        Ok(io_error) => AppError::from_io(*io_error, path),
+        Err(error) => AppError::from_io(std::io::Error::other(error.to_string()), path),
+    }
+}
+
+fn env_auth_token_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PAPERCUTS_AUTH_TOKEN_FILE")
+        && !path.is_empty()
+    {
+        Some(PathBuf::from(path))
+    } else {
+        None
+    }
+}
+
+fn load_auth_token(path: &Path) -> AppResult<String> {
+    let contents = std::fs::read_to_string(path).map_err(|error| AppError::from_io(error, path))?;
+    let token = contents.lines().next().unwrap_or("").trim();
+    if token.chars().count() < 16 {
+        return Err(AppError::config(
+            format!(
+                "auth token in {} is shorter than 16 characters",
+                path.display()
+            ),
+            "Put a token of at least 16 characters on the first line of the auth token file.",
+        ));
+    }
+    Ok(token.to_owned())
+}
+
+fn handle_http_request(
+    mut request: tiny_http::Request,
+    file: &Option<PathBuf>,
+    token: Option<&str>,
+) {
+    let is_mcp_path = request.url().split('?').next() == Some("/mcp");
+    if !is_mcp_path {
+        drain_body(&mut request);
+        respond_plain(request, 404, "not found", None);
+        return;
+    }
+    if *request.method() != tiny_http::Method::Post {
+        drain_body(&mut request);
+        respond_plain(request, 405, "method not allowed", None);
+        return;
+    }
+    if let Some(expected) = token
+        && !is_authorized(&request, expected)
+    {
+        drain_body(&mut request);
+        respond_plain(
+            request,
+            401,
+            "unauthorized",
+            Some((b"WWW-Authenticate", &b"Bearer"[..])),
+        );
+        return;
+    }
+    if !has_json_content_type(&request) {
+        drain_body(&mut request);
+        respond_plain(request, 415, "unsupported media type", None);
+        return;
+    }
+    let mut body = Vec::new();
+    let read_result = request
+        .as_reader()
+        .take(MAX_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut body);
+    if read_result.is_err() {
+        respond_plain(request, 500, "internal server error", None);
+        return;
+    }
+    if body.len() > MAX_BODY_BYTES {
+        drain_body(&mut request);
+        respond_plain(request, 413, "payload too large", None);
+        return;
+    }
+    let parsed: Option<Value> = serde_json::from_slice(&body).ok();
+    if let Some(value) = &parsed
+        && value.is_object()
+        && value.get("id").is_none()
+    {
+        let _ = request.respond(tiny_http::Response::empty(202));
+        return;
+    }
+    let body_text = String::from_utf8_lossy(&body);
+    match handle(&body_text, file) {
+        Some(response) => {
+            let payload = tiny_http::Response::from_string(response.to_string())
+                .with_status_code(200)
+                .with_header(static_header(b"Content-Type", b"application/json"));
+            let _ = request.respond(payload);
+        }
+        None => {
+            let _ = request.respond(tiny_http::Response::empty(202));
+        }
+    }
+}
+
+fn drain_body(request: &mut tiny_http::Request) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match request.as_reader().read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn respond_plain(
+    request: tiny_http::Request,
+    status: u16,
+    body: &str,
+    extra_header: Option<(&[u8], &[u8])>,
+) {
+    let mut response = tiny_http::Response::from_string(body.to_owned()).with_status_code(status);
+    if let Some((name, value)) = extra_header {
+        response = response.with_header(static_header(name, value));
+    }
+    let _ = request.respond(response);
+}
+
+fn static_header(name: &[u8], value: &[u8]) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(name, value).unwrap()
+}
+
+fn is_authorized(request: &tiny_http::Request, expected: &str) -> bool {
+    let Some(header) = request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Authorization"))
+    else {
+        return false;
+    };
+    let value = header.value.as_str().trim();
+    let Some(separator) = value.find(|c: char| c.is_whitespace()) else {
+        return false;
+    };
+    let (scheme, token) = value.split_at(separator);
+    scheme.eq_ignore_ascii_case("Bearer") && tokens_equal(token.trim(), expected)
+}
+
+fn tokens_equal(left: &str, right: &str) -> bool {
+    let left_digest = Sha256::digest(left.as_bytes());
+    let right_digest = Sha256::digest(right.as_bytes());
+    let mut diff = 0u8;
+    for index in 0..left_digest.len() {
+        diff |= left_digest[index] ^ right_digest[index];
+    }
+    diff == 0
+}
+
+fn has_json_content_type(request: &tiny_http::Request) -> bool {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Content-Type"))
+        .is_some_and(|header| {
+            let media_type = header.value.as_str().split(';').next().unwrap_or("").trim();
+            media_type.eq_ignore_ascii_case("application/json")
+        })
 }
 
 fn handle(line: &str, file: &Option<PathBuf>) -> Option<Value> {
@@ -522,5 +736,27 @@ fn string_array_arg(args: &Value, key: &str) -> Result<Option<Vec<String>>, Stri
             Ok(Some(out))
         }
         Some(_) => Err(format!("argument {key} must be an array of strings")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_error_preserves_io_kind() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+        let denied: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        let mapped = bind_error(denied, &addr);
+        assert_eq!(mapped.code, "permission_denied");
+        assert_eq!(mapped.exit_code, 77);
+
+        let plain: Box<dyn std::error::Error + Send + Sync> = "boom".into();
+        let mapped = bind_error(plain, &addr);
+        assert_eq!(mapped.code, "io_error");
+        assert_eq!(mapped.exit_code, 74);
     }
 }

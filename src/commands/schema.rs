@@ -28,13 +28,14 @@ pub fn contract(target: SchemaTarget) -> Value {
                 "resolve": {"positional":"one or more IDs; optional pc_ plus at least 4 hex digits each","flags":{"--note":"TEXT; leading hyphens accepted","--agent":"NAME","--dry-run":"boolean"},"output":{"one":"{changed,record-with-resolution}","two_or_more":"{changed,records:[...]}; IDs are canonicalized, sorted, and duplicate inputs collapse; mixed already-resolved IDs warn with a sorted count/list"},"read_only":false,"appends":true,"destructive":false},
                 "schema": {"positional":"all|record|error|exit-codes; default all","read_only":true,"appends":false,"destructive":false},
                 "doctor": {"flags":{},"output":"{healthy,findings,checked_lines}","exit_codes":{"0":"healthy","1":"findings"},"read_only":true,"appends":false,"destructive":false},
-                "mcp": {"flags":{},"output":"JSON-RPC 2.0 over stdio; tools papercuts_add|papercuts_list|papercuts_resolve|papercuts_doctor|papercuts_schema; resources papercuts://schema and papercuts://log","read_only":false,"appends":true,"destructive":false}
+                "mcp": {"flags":{"--http":"serve JSON-RPC over HTTP POST /mcp instead of stdio; --bind and --auth-token-file require --http","--bind":"ADDR; HTTP bind address; default 127.0.0.1:8787; requires --http","--auth-token-file":"PATH; file whose first line is the HTTP bearer token (>=16 chars); requires --http; token may instead come from PAPERCUTS_AUTH_TOKEN_FILE in HTTP mode"},"output":"JSON-RPC 2.0 over stdio, or over HTTP POST /mcp with --http (stateless; notifications get HTTP 202, other HTTP-layer failures are plain HTTP); tools papercuts_add|papercuts_list|papercuts_resolve|papercuts_doctor|papercuts_schema; resources papercuts://schema and papercuts://log","read_only":false,"appends":true,"destructive":false}
             },
             "global_flags": ["--file <PATH>","--pretty"],
             "env": {
                 "PAPERCUTS_FILE":"log-file override","PAPERCUTS_DATA_DIR":"directory holding log.jsonl; overrides the system data dir",
                 "PAPERCUTS_AGENT":"agent-name fallback",
-                "PAPERCUTS_NOW":"full RFC3339 clock override"
+                "PAPERCUTS_NOW":"full RFC3339 clock override",
+                "PAPERCUTS_AUTH_TOKEN_FILE":"auth-token-file path for MCP HTTP mode only; used when --auth-token-file is absent; empty is ignored"
             },
             "records": records,
             "id": {"prefix":"pc_","hex_digits":12,"hash":"SHA-256 first 6 bytes","fields_in_order":["ts","agent","text","severity","sorted tags joined with comma"],"encoding":"u32 little-endian UTF-8 byte length before each field"},

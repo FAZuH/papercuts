@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -57,8 +58,28 @@ pub enum Command {
     },
     #[command(about = "Validate the log file (diagnose-only)")]
     Doctor,
-    #[command(about = "Run the MCP server on stdio (tools: add/list/resolve/doctor/schema)")]
-    Mcp,
+    #[command(
+        about = "Run the MCP server on stdio, or over HTTP with --http (tools: add/list/resolve/doctor/schema)"
+    )]
+    Mcp(McpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    #[arg(long, help = "Serve JSON-RPC over HTTP POST /mcp instead of stdio")]
+    pub http: bool,
+    #[arg(
+        long,
+        value_name = "ADDR",
+        help = "HTTP bind address (default 127.0.0.1:8787); requires --http"
+    )]
+    pub bind: Option<SocketAddr>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "File whose first line is the HTTP bearer token; requires --http"
+    )]
+    pub auth_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -200,6 +221,34 @@ mod tests {
             panic!("expected list")
         };
         assert_eq!(args.format, OutputFormat::Table);
+    }
+
+    #[test]
+    fn parser_accepts_mcp_http_flags() {
+        let cli = Cli::try_parse_from(["papercuts", "mcp", "--http"]).unwrap();
+        let Command::Mcp(args) = cli.command else {
+            panic!("expected mcp")
+        };
+        assert!(args.http);
+        assert_eq!(args.bind, None);
+        assert_eq!(args.auth_token_file, None);
+
+        let cli = Cli::try_parse_from([
+            "papercuts",
+            "mcp",
+            "--http",
+            "--bind",
+            "127.0.0.1:9999",
+            "--auth-token-file",
+            "token.txt",
+        ])
+        .unwrap();
+        let Command::Mcp(args) = cli.command else {
+            panic!("expected mcp")
+        };
+        assert_eq!(args.bind.map(|addr| addr.port()), Some(9999));
+        assert_eq!(args.auth_token_file, Some(PathBuf::from("token.txt")));
+        assert!(Cli::try_parse_from(["papercuts", "mcp", "--bind", "not-an-addr"]).is_err());
     }
 
     #[test]
