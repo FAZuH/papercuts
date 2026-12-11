@@ -1,4 +1,6 @@
-## 0.1.0 (2026-12-11)
+## [0.1.1](https://github.com/FAZuH/papercuts/compare/v0.1.0...v0.1.1) (2026-12-11)
+
+## [0.1.0](https://github.com/FAZuH/papercuts/compare/7962c4aa89b228559d674ffec9d5febdb92b9332...v0.1.0) (2026-12-11)
 
 
 ### Features
