@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# control-papercuts - control-cli equivalent for papercuts verification.
+# Subcommands: doctor | cli -- <args> | mcp | serve [--token-file F] | post --body J [--token-file F] [--path P] | stop
+# Env: PAPERCUTS_VERIFY_BIN, PAPERCUTS_VERIFY_DIR (required for cli/mcp/serve/post), PAPERCUTS_VERIFY_NOW
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+NOW="${PAPERCUTS_VERIFY_NOW:-2026-07-09T18:30:00.123456Z}"
+DIR="${PAPERCUTS_VERIFY_DIR:-}"
+
+resolve_bin() {
+  if [ -n "${PAPERCUTS_VERIFY_BIN:-}" ]; then printf '%s' "$PAPERCUTS_VERIFY_BIN"
+  elif [ -x "$REPO_ROOT/target/release/papercuts" ]; then printf '%s' "$REPO_ROOT/target/release/papercuts"
+  elif [ -x "$REPO_ROOT/target/debug/papercuts" ]; then printf '%s' "$REPO_ROOT/target/debug/papercuts"
+  else command -v papercuts 2>/dev/null || true; fi
+}
+
+BIN="$(resolve_bin)"
+
+require_dir() {
+  if [ -z "$DIR" ]; then
+    echo "control-papercuts: PAPERCUTS_VERIFY_DIR is not set (see verify-papercuts SKILL.md Launch)" >&2
+    exit 64
+  fi
+  mkdir -p "$DIR/evidence"
+}
+
+transcript() {
+  printf '$ papercuts %s\n' "$*" >> "$DIR/evidence/transcript.txt"
+}
+
+# run_bin <label> <args...> : inherit stdio, propagate exit, append transcript.
+run_bin() {
+  local label="$1"; shift
+  transcript "$label $*"
+  env -u PAPERCUTS_FILE -u PAPERCUTS_DATA_DIR -u XDG_DATA_HOME \
+      PAPERCUTS_NOW="$NOW" "$BIN" "$@"
+  local rc=$?
+  printf 'exit=%s\n' "$rc" >> "$DIR/evidence/transcript.txt"
+  return "$rc"
+}
+
+cmd_doctor() {
+  local fail=0 tmp
+  [ -n "$DIR" ] && mkdir -p "$DIR/evidence"
+  if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "FAIL binary not found (set PAPERCUTS_VERIFY_BIN or cargo build --release)"; exit 1
+  fi
+  echo "ok binary: $BIN"
+  local ver; ver="$("$BIN" --version 2>&1)" || fail=1
+  case "$ver" in papercuts\ *) echo "ok version: $ver";; *) echo "FAIL version: $ver"; fail=1;; esac
+  local schema; schema="$("$BIN" schema 2>/dev/null)" || fail=1
+  case "$schema" in *'"contract":1'*) echo "ok schema contract:1";; *) echo "FAIL schema contract"; fail=1;; esac
+  tmp="$(mktemp -d)"
+  "$BIN" --file "$tmp/log.jsonl" list >/dev/null 2>&1; rc=$?
+  if [ "$rc" -eq 66 ]; then
+    echo "ok explicit-missing: --file to absent path lists as not_found (exit 66)"
+  else
+    echo "FAIL explicit-missing: exit $rc, want 66"; fail=1
+  fi
+  # Virtual-empty check uses a discovered-missing path: PAPERCUTS_DATA_DIR to an absent file.
+  if PAPERCUTS_NOW="$NOW" PAPERCUTS_DATA_DIR="$tmp" "$BIN" list >/dev/null 2>&1; then
+    echo "ok empty: discovered-missing store lists as virtual empty (exit 0)"
+  else
+    echo "FAIL empty: discovered-missing store did not exit 0"; fail=1
+  fi
+  rm -rf "$tmp"
+  if command -v curl >/dev/null 2>&1; then echo "ok curl: present (MCP HTTP recipes)"; else echo "FAIL curl: missing"; fail=1; fi
+  exit "$fail"
+}
+
+cmd_cli() {
+  [ "${1:-}" = "--" ] && shift
+  require_dir
+  local args=("$@")
+  if [[ " ${args[*]} " != *" --file "* ]]; then
+    run_bin cli --file "$DIR/log.jsonl" "${args[@]}"
+  else
+    run_bin cli "${args[@]}"
+  fi
+}
+
+cmd_mcp() {
+  require_dir
+  transcript "mcp (stdio, stdin piped)"
+  env -u PAPERCUTS_FILE -u PAPERCUTS_DATA_DIR -u XDG_DATA_HOME \
+      PAPERCUTS_NOW="$NOW" timeout 10 "$BIN" --file "$DIR/log.jsonl" mcp
+  local rc=$?
+  printf 'exit=%s\n' "$rc" >> "$DIR/evidence/transcript.txt"
+  return "$rc"
+}
+
+cmd_serve() {
+  require_dir
+  local extra=()
+  if [ "${1:-}" = "--token-file" ]; then extra+=(--auth-token-file "$2"); fi
+  if [ -f "$DIR/http.pid" ] && kill -0 "$(cat "$DIR/http.pid")" 2>/dev/null; then
+    echo "control-papercuts: server already running (pid $(cat "$DIR/http.pid"))" >&2; return 1
+  fi
+  env -u PAPERCUTS_FILE -u PAPERCUTS_DATA_DIR -u XDG_DATA_HOME \
+      PAPERCUTS_NOW="$NOW" \
+    nohup "$BIN" --file "$DIR/log.jsonl" mcp --http --bind 127.0.0.1:0 "${extra[@]}" \
+    >"$DIR/evidence/http-server.log" 2>"$DIR/evidence/http-server.err" &
+  printf '%s' "$!" > "$DIR/http.pid"
+  transcript "mcp --http --bind 127.0.0.1:0 ${extra[*]}"
+  local i line=""
+  for i in $(seq 1 50); do
+    line="$(grep -Eo '127\.0\.0\.1:[0-9]+' "$DIR/evidence/http-server.err" 2>/dev/null | head -1 || true)"
+    [ -n "$line" ] && break
+    kill -0 "$(cat "$DIR/http.pid")" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [ -z "$line" ]; then
+    echo "control-papercuts: server did not announce a bind address; see $DIR/evidence/http-server.err" >&2
+    return 1
+  fi
+  printf '%s' "$line" > "$DIR/http.addr"
+  echo "ok serving: http://$line/mcp pid=$(cat "$DIR/http.pid")"
+}
+
+cmd_post() {
+  require_dir
+  local body="" token_file="" path="/mcp"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --body) body="$2"; shift 2;;
+      --token-file) token_file="$2"; shift 2;;
+      --path) path="$2"; shift 2;;
+      *) echo "control-papercuts post: unknown arg $1" >&2; exit 64;;
+    esac
+  done
+  [ -n "$body" ] || { echo "control-papercuts post: --body required" >&2; exit 64; }
+  [ -f "$DIR/http.addr" ] || { echo "control-papercuts post: no server (run serve first)" >&2; exit 64; }
+  local addr; addr="$(cat "$DIR/http.addr")"
+  local hdr=(-H 'Content-Type: application/json')
+  if [ -n "$token_file" ]; then
+    local tok; tok="$(head -1 "$token_file" | tr -d '[:space:]')"
+    hdr+=(-H "Authorization: Bearer $tok")
+  fi
+  transcript "POST http://$addr$path body=$body"
+  local out rc
+  out="$(curl -sS -X POST "http://$addr$path" "${hdr[@]}" --data-binary "$body" -w '\nHTTP_STATUS:%{http_code}\n')"
+  rc=$?
+  printf '%s\n' "$out"
+  printf 'curl_exit=%s\n' "$rc" >> "$DIR/evidence/transcript.txt"
+  return "$rc"
+}
+
+cmd_stop() {
+  require_dir
+  if [ -f "$DIR/http.pid" ]; then
+    local pid; pid="$(cat "$DIR/http.pid")"
+    if kill -0 "$pid" 2>/dev/null; then kill "$pid"; sleep 0.2; kill -9 "$pid" 2>/dev/null || true; fi
+    rm -f "$DIR/http.pid" "$DIR/http.addr"
+    echo "ok stopped pid $pid"
+  else
+    echo "ok no server running"
+  fi
+}
+
+case "${1:-}" in
+  doctor) cmd_doctor;;
+  cli) shift; cmd_cli "$@";;
+  mcp) cmd_mcp;;
+  serve) shift; cmd_serve "$@";;
+  post) shift; cmd_post "$@";;
+  stop) cmd_stop;;
+  *) echo "usage: control-papercuts doctor|cli -- <args>|mcp|serve [--token-file F]|post --body J [--token-file F]|stop" >&2; exit 64;;
+esac

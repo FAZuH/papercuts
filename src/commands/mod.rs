@@ -24,6 +24,6 @@ pub fn run(cli: Cli, now: Timestamp) -> AppResult<i32> {
             Ok(0)
         }
         Command::Doctor => doctor::run(cli.file, cli.pretty),
-        Command::Mcp => mcp::run(cli.file),
+        Command::Mcp(args) => mcp::run(cli.file, args),
     }
 }
