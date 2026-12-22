@@ -11,8 +11,7 @@ DIR="${PAPERCUTS_VERIFY_DIR:-}"
 
 resolve_bin() {
   if [ -n "${PAPERCUTS_VERIFY_BIN:-}" ]; then printf '%s' "$PAPERCUTS_VERIFY_BIN"
-  elif [ -x "$REPO_ROOT/target/release/papercuts" ]; then printf '%s' "$REPO_ROOT/target/release/papercuts"
-  elif [ -x "$REPO_ROOT/target/debug/papercuts" ]; then printf '%s' "$REPO_ROOT/target/debug/papercuts"
+  elif [ -x "$REPO_ROOT/papercuts" ]; then printf '%s' "$REPO_ROOT/papercuts"
   else command -v papercuts 2>/dev/null || true; fi
 }
 
@@ -45,7 +44,7 @@ cmd_doctor() {
   local fail=0 tmp
   [ -n "$DIR" ] && mkdir -p "$DIR/evidence"
   if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "FAIL binary not found (set PAPERCUTS_VERIFY_BIN or cargo build --release)"; exit 1
+    echo "FAIL binary not found (set PAPERCUTS_VERIFY_BIN or blood build --release)"; exit 1
   fi
   echo "ok binary: $BIN"
   local ver; ver="$("$BIN" --version 2>&1)" || fail=1

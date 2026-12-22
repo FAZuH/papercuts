@@ -1,6 +1,6 @@
 ---
 name: verify-papercuts
-description: "Control-cli verification skill for papercuts: drives the real Rust CLI (add/list/resolve/schema/doctor) and the MCP stdio + HTTP surfaces with an isolated store and captures stdout/stderr/exit evidence. Use whenever a pstack/poteto playbook names control-cli/control-ui or 'the control skill', or when proving papercuts behavior change live the way a user would."
+description: "Control-cli verification skill for papercuts: drives the real CLI (add/list/resolve/schema/doctor) and the MCP stdio + HTTP surfaces with an isolated store and captures stdout/stderr/exit evidence. Use whenever a pstack/poteto playbook names control-cli/control-ui or 'the control skill', or when proving papercuts behavior change live the way a user would."
 ---
 
 # Verify papercuts (control-cli)
@@ -20,15 +20,14 @@ Short-lived CLI: there is no server to keep alive (except MCP HTTP, below).
 Launch = build once, then drive each run in its own isolated data dir.
 
 ```sh
-cargo build --release
+blood build --release
 export PAPERCUTS_VERIFY_DIR="$(mktemp -d /tmp/opencode/papercuts-verify.XXXXXX)"
 export PATH="$PWD/.opencode/skills/verify-papercuts/scripts:$PATH"
 mkdir -p "$PAPERCUTS_VERIFY_DIR/evidence"
 ```
 
 - Binary resolution in the helper: `$PAPERCUTS_VERIFY_BIN`, else
-  `target/release/papercuts`, else `target/debug/papercuts`, else `papercuts`
-  on `PATH`.
+  `./papercuts` in the repo root, else `papercuts` on `PATH`.
 - Every drive writes only to `$PAPERCUTS_VERIFY_DIR/log.jsonl`. The helper
   injects `--file` and unsets `PAPERCUTS_FILE`, `PAPERCUTS_DATA_DIR`, and
   `XDG_DATA_HOME` for the child, so a drive can never touch the real global
@@ -93,7 +92,7 @@ after `add`/`resolve`).
 Proof standards:
 
 - Exercise the real user path (the binary, MCP tools over stdio/HTTP).
-  Internal setters and `cargo test` are not substitutes; tests are the formal
+  Internal setters and `blood test` are not substitutes; tests are the formal
   lane (`verify-papercuts-formal`), this skill is the live lane.
 - Evidence lives in `$PAPERCUTS_VERIFY_DIR/evidence/` and survives cleanup.
   Name the evidence file and feature ID with every artifact.

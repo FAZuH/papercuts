@@ -14,10 +14,13 @@
 
 ## Installation
 
+Needs the [Blood](https://github.com/anomalyco/blood) toolchain (tested with 0.0.19).
+
 ```bash
 git clone https://github.com/FAZuH/papercuts
 cd papercuts
-cargo install --path .
+blood build --release
+install -Dm755 papercuts ~/.local/bin/papercuts
 ```
 
 ## Usage
