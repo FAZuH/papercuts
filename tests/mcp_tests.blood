@@ -1,0 +1,271 @@
+namespace papercuts
+
+// The MCP stdio surface, driven through the built binary.
+
+pub struct McpTestError {
+    message: str
+}
+
+pub fn mcp_fail(message: str) -> McpTestError {
+    McpTestError { message: message.clone() }
+}
+
+/// The value at a dotted path as compact JSON, so strings keep their quotes and a type
+/// mismatch cannot pass. `<missing>` when the path or the document is not there.
+pub fn mcp_raw(json: str, path: str) -> str {
+    let value: std.json.Value = match parse_line(std.bytes.of_str(json).view_of()) {
+        .Some(v) => v,
+        .None => return "<not json>",
+    }
+    for part in path.split(".") {
+        let next: std.json.Value = if value.is_array() {
+            let index: u64 = std.num.parse_u64(part) ?? std.u64.MAX
+            match value.at_view(index) {
+                .Some(found) => found.to_owned(),
+                .None => return "<missing>",
+            }
+        } else {
+            match value.get_view(part) {
+                .Some(found) => found.to_owned(),
+                .None => return "<missing>",
+            }
+        }
+        value = move next
+    }
+    value.encode()
+}
+
+/// The decoded string at `path`; fails when the value there is not a string.
+pub fn mcp_str(json: str, path: str) -> str fails { McpTestError } {
+    if !mcp_raw(json, path).starts_with("\"") {
+        fail mcp_fail("no string at $path in $json")
+    }
+    field(json, path)
+}
+
+/// `element[key]`, as compact JSON, for every element of the array at `path`.
+pub fn mcp_column(json: str, path: str, key: str) -> Vec<str> fails { McpTestError } {
+    let raw = mcp_raw(json, path)
+    let array: std.json.Value = match parse_line(std.bytes.of_str(raw).view_of()) {
+        .Some(v) => v,
+        .None => fail mcp_fail("no array at $path in $json"),
+    }
+    if !array.is_array() {
+        fail mcp_fail("no array at $path in $json")
+    }
+    let out: Vec<str> = []
+    for i in 0..array.len() {
+        if array.at_view(i) is .Some(item) {
+            out.push(mcp_raw(item.to_owned().encode(), key))
+        }
+    }
+    out
+}
+
+/// The non-empty lines of `stdout`, each of which must be one JSON document.
+pub fn mcp_lines(stdout: str) -> Vec<str> fails { McpTestError } {
+    let lines: Vec<str> = []
+    for line in stdout.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        if parse_line(std.bytes.of_str(line).view_of()).is_none() {
+            fail mcp_fail("response line is not JSON: $line")
+        }
+        lines.push(line.clone())
+    }
+    lines
+}
+
+/// One stdio session: every request on its own line, then end of input.
+pub fn mcp_run_server(dir: str, requests: Vec<str>) -> Vec<str>
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError, McpTestError }
+{
+    let input: str = ""
+    for request in requests {
+        input.push(request)
+        input.push("\n")
+    }
+    let run = run_in(dir, ["mcp"], input, [])?
+    std.test.assert_eq("server exit status", run.code, 0)
+    std.test.assert_eq("stderr must stay empty in MCP mode", run.stderr, "")
+    mcp_lines(run.stdout)?
+}
+
+priv fn mcp_by_id(responses: Vec<str>, id: i64) -> str fails { McpTestError } {
+    let wanted = "$id"
+    for response in responses {
+        if mcp_raw(response, "id") == wanted {
+            return response.clone()
+        }
+    }
+    fail mcp_fail("no response for id $id")
+}
+
+test "mcp_stdio_full_tool_surface" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let requests: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"papercuts_add","arguments":{"text":"mcp cut","agent":"tester","severity":"major","tags":["mcp"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"papercuts_list","arguments":{"format":"table"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"papercuts_schema","arguments":{"target":"record"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"resources/list"}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"papercuts://log"}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"bogus/method"}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"papercuts_add","arguments":{"text":42}}}"#,
+        ]
+        let responses = mcp_run_server(dir, requests)?
+        // notifications/initialized gets no response.
+        assert responses.len() == requests.len() - 1
+
+        let init = mcp_by_id(responses, 1)?
+        assert mcp_raw(init, "result.protocolVersion") == r#""2025-06-18""#
+        assert mcp_raw(init, "result.serverInfo.name") == r#""papercuts""#
+
+        let tools = mcp_by_id(responses, 2)?
+        let names = mcp_column(tools, "result.tools", "name")?
+        assert std.text.join(names, ",") == r#""papercuts_add","papercuts_list","papercuts_resolve","papercuts_doctor","papercuts_schema""#
+        assert mcp_raw(tools, "result.tools.0.inputSchema.required") == r#"["text"]"#
+
+        let added = mcp_by_id(responses, 3)?
+        assert mcp_raw(added, "result.isError") == "false"
+        assert mcp_raw(added, "result.structuredContent.record.text") == r#""mcp cut""#
+        assert mcp_raw(added, "result.structuredContent.changed") == "true"
+        let cut_id = mcp_str(added, "result.structuredContent.record.id")?
+        let envelope = mcp_str(added, "result.content.0.text")?
+        assert mcp_raw(envelope, "ok") == "true"
+        assert mcp_str(envelope, "meta.file")? == "$dir/data/log.jsonl"
+
+        let table = mcp_by_id(responses, 4)?
+        let table_text = mcp_str(table, "result.content.0.text")?
+        std.test.assert_msg(table_text.contains("ID"), "table header missing: $table_text")
+        std.test.assert_msg(table_text.contains("mcp cut"), "table row missing: $table_text")
+
+        let schema = mcp_by_id(responses, 5)?
+        assert mcp_raw(schema, "result.structuredContent.records.cut").starts_with("{")
+
+        let resources = mcp_by_id(responses, 6)?
+        let uris = mcp_column(resources, "result.resources", "uri")?
+        assert std.text.join(uris, ",") == r#""papercuts://schema","papercuts://log""#
+
+        let log = mcp_by_id(responses, 7)?
+        let log_text = mcp_str(log, "result.contents.0.text")?
+        std.test.assert_msg(log_text.contains(cut_id), "log resource missing the cut: $log_text")
+
+        assert mcp_raw(mcp_by_id(responses, 8)?, "result") == "{}"
+        assert mcp_raw(mcp_by_id(responses, 9)?, "error.code") == "-32601"
+        assert mcp_raw(mcp_by_id(responses, 10)?, "error.code") == "-32602"
+        assert mcp_raw(mcp_by_id(responses, 11)?, "error.code") == "-32602"
+
+        // Second session against the same store: resolve + doctor + list.
+        let requests2: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"papercuts_resolve","arguments":{"ids":["@ID"],"note":"fixed","agent":"tester"}}}"#.replace("@ID", cut_id),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"papercuts_doctor","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"papercuts_list","arguments":{"status":"all"}}}"#,
+        ]
+        let responses2 = mcp_run_server(dir, requests2)?
+        let resolved = mcp_by_id(responses2, 1)?
+        assert mcp_raw(resolved, "result.structuredContent.record.status") == r#""resolved""#
+        assert mcp_raw(resolved, "result.structuredContent.record.resolution.note") == r#""fixed""#
+        let doctor = mcp_by_id(responses2, 2)?
+        assert mcp_raw(doctor, "result.structuredContent.healthy") == "true"
+        let listed = mcp_by_id(responses2, 3)?
+        assert mcp_raw(listed, "result.structuredContent.count") == "1"
+        assert mcp_raw(listed, "result.structuredContent.items.0.status") == r#""resolved""#
+
+        assert std.sys.Fs.exists("$dir/data/log.jsonl")?
+        assert !std.sys.Fs.exists("$dir/.papercuts.jsonl")?
+        drop_sandbox(dir)?
+    }
+}
+
+test "mcp_malformed_line_is_a_parse_error_not_a_crash" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let ping = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#
+        let input = "not json\n$ping\n"
+        let run = run_in(dir, ["mcp"], input, ["PAPERCUTS_NOW"])?
+        assert run.code == 0
+        let responses = mcp_lines(run.stdout)?
+        assert responses.len() == 2
+        assert mcp_raw(responses[0], "error.code") == "-32700"
+        assert mcp_raw(responses[0], "id") == "null"
+        assert mcp_raw(responses[1], "id") == "7"
+        drop_sandbox(dir)?
+    }
+}
+
+/// Request number `id` of kind `code`; codes above 3 are a notification, which has no id.
+priv fn mcp_request_for(code: u64, id: u64) -> str {
+    let template: str = if code == 0 {
+        r#"{"jsonrpc":"2.0","id":@ID,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
+    } else if code == 1 {
+        r#"{"jsonrpc":"2.0","id":@ID,"method":"tools/list"}"#
+    } else if code == 2 {
+        r#"{"jsonrpc":"2.0","id":@ID,"method":"ping"}"#
+    } else if code == 3 {
+        r#"{"jsonrpc":"2.0","id":@ID,"method":"tools/call","params":{"name":"papercuts_list","arguments":{}}}"#
+    } else {
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    }
+    template.replace("@ID", "$id")
+}
+
+priv fn mcp_check_sequence(codes: Vec<u64>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError, McpTestError }
+{
+    let requests: Vec<str> = []
+    let expected_ids: Vec<i64> = []
+    let shown: str = ""
+    for i in 0..codes.len() {
+        let code = codes[i]
+        let id = i + 1
+        requests.push(mcp_request_for(code, id))
+        if code <= 3 {
+            expected_ids.push(id.to_i64())
+        }
+        shown.push("$code ")
+    }
+    let dir = new_sandbox()?
+    let responses = mcp_run_server(dir, requests)?
+    std.test.assert_eq("response count for codes $shown", responses.len(), expected_ids.len())
+    let got_ids: Vec<i64> = []
+    for response in responses {
+        let raw = mcp_raw(response, "id")
+        try {
+            got_ids.push(std.num.parse_i64(raw)?)
+        } catch {
+            std.Malformed { .. } => fail mcp_fail("id is not an integer for codes $shown: $response"),
+            std.Overflow => fail mcp_fail("id is out of range for codes $shown: $response"),
+        }
+        std.test.assert_eq_str("jsonrpc version for codes $shown", mcp_raw(response, "jsonrpc"), r#""2.0""#)
+    }
+    got_ids.sort()
+    expected_ids.sort()
+    std.test.assert_msg(got_ids == expected_ids, "response ids differ from request ids for codes $shown")
+    drop_sandbox(dir)?
+}
+
+// Property: a session answers exactly the ids it was sent. Sixty seeded sequences of up to
+// eight messages; the first is the empty session.
+test "mcp_generated_sequences_answer_exactly_the_request_ids" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        mcp_check_sequence([])?
+        let rng = std.rand.seeded(494)
+        for _ in 1..60 {
+            let codes: Vec<u64> = []
+            let count = rng.below(9)
+            for _ in 0..count {
+                codes.push(rng.below(5))
+            }
+            mcp_check_sequence(codes)?
+        }
+    }
+}

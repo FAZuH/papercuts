@@ -1,0 +1,137 @@
+namespace papercuts
+
+// Black-box harness: the tests here run the built binary (`blood build` first) in a throwaway
+// directory, so no test can reach the real log. `PAPERCUTS_BIN` overrides the binary path.
+
+pub const TEST_NOW: str = "2026-07-09T18:30:00.123456Z"
+
+pub struct Run {
+    code: i64
+    stdout: str
+    stderr: str
+}
+
+pub fn binary_path() -> str needs { std.sys.Env, std.sys.FsSys } {
+    if std.sys.Env.var("PAPERCUTS_BIN") is .Some(path) && !path.is_empty() {
+        return path.clone()
+    }
+    path_join(std.sys.cwd() ?? ".", "papercuts")
+}
+
+/// A fresh empty directory. `drop_sandbox` it when the test passes; a failed test leaves it
+/// behind for inspection.
+pub fn new_sandbox() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("papercuts")?
+    std.r#test.TempDir.keep(move temp)
+}
+
+pub fn drop_sandbox(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(dir)?
+}
+
+/// The child environment: isolated `HOME` and data directory and a fixed clock. An override
+/// `KEY=VALUE` replaces a variable; a bare `KEY` removes it. `@D` stands for the sandbox.
+pub fn test_env(dir: str, overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let base: Vec<str> = [
+        "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}",
+        "HOME=$dir/home",
+        "PAPERCUTS_DATA_DIR=$dir/data",
+        "PAPERCUTS_NOW=$TEST_NOW",
+    ]
+    for entry in overrides {
+        let key: str = entry.split("=")[0].clone()
+        let kept: Vec<str> = []
+        for old in base {
+            if old.split("=")[0] != key {
+                kept.push(old.clone())
+            }
+        }
+        if entry.contains("=") {
+            kept.push(entry.replace("@D", dir))
+        }
+        base = move kept
+    }
+    base
+}
+
+pub fn test_command(dir: str, args: Vec<str>, overrides: Vec<str>) -> std.sys.Command
+    needs { std.sys.Env, std.sys.FsSys }
+{
+    let expanded: Vec<str> = []
+    for arg in args {
+        expanded.push(arg.replace("@D", dir))
+    }
+    std.sys.Command {
+        program: binary_path(),
+        args: expanded,
+        cwd: dir.clone(),
+        env: .Some(test_env(dir, overrides)),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000,
+    }
+}
+
+/// Runs the binary with `stdin` piped in.
+pub fn run_in(dir: str, args: Vec<str>, stdin: str, overrides: Vec<str>) -> Run
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError }
+{
+    let options = std.sys.SpawnOptions.piped()
+    let child = std.sys.spawn_io(test_command(dir, args, overrides), options)?
+    // A child that exits without reading its input is still worth reporting.
+    let _ = try child.write_all(std.bytes.of_str(stdin).view_of())
+    child.close_stdin()
+    let out = std.sys.IoChild.close(move child)?
+    let code: i64 = match out.status {
+        .Code(n) => n.to_i64(),
+        _ => -1,
+    }
+    Run { code: code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+pub fn run_args(dir: str, args: Vec<str>) -> Run
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError }
+{
+    run_in(dir, args, "", [])?
+}
+
+/// The value at a dotted path (`data.items.0.id`): strings as they are, anything else as
+/// compact JSON, `<missing>` when the path or the document is not there.
+pub fn field(json: str, path: str) -> str {
+    let value: std.json.Value = match parse_line(std.bytes.of_str(json).view_of()) {
+        .Some(v) => v,
+        .None => return "<not json>",
+    }
+    for part in path.split(".") {
+        let next: std.json.Value = if value.is_array() {
+            let index: u64 = std.num.parse_u64(part) ?? std.u64.MAX
+            match value.at_view(index) {
+                .Some(found) => found.to_owned(),
+                .None => return "<missing>",
+            }
+        } else {
+            match value.get_view(part) {
+                .Some(found) => found.to_owned(),
+                .None => return "<missing>",
+            }
+        }
+        value = move next
+    }
+    match value.as_str() {
+        .Some(text) => text,
+        .None => value.encode(),
+    }
+}
+
+test "the binary adds and lists in an isolated data directory" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let added = run_args(dir, ["add", "harness smoke", "--agent", "t"])?
+        assert added.code == 0
+        assert field(added.stdout, "data.changed") == "true"
+        let listed = run_in(dir, ["list"], "", ["PAPERCUTS_AGENT=unused"])?
+        assert field(listed.stdout, "data.items.0.text") == "harness smoke"
+        assert field(listed.stdout, "meta.file") == "$dir/data/log.jsonl"
+        drop_sandbox(dir)?
+    }
+}

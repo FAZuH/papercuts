@@ -1,0 +1,13 @@
+namespace papercuts
+
+test "io not found maps to io error 74" {
+    let err = from_errno(std.os.ENOENT, "/tmp/x")
+    assert err.code == "io_error"
+    assert err.exit_code == 74
+}
+
+test "log open not found maps to not found 66" {
+    let err = from_log_open(std.os.ENOENT, "/tmp/x")
+    assert err.code == "not_found"
+    assert err.exit_code == 66
+}

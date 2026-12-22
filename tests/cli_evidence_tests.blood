@@ -1,0 +1,872 @@
+namespace papercuts
+
+// Port of the first block of `tests/cli.rs`: evidence capture and redaction, stderr evidence
+// files, and success envelope shapes. Test names are the Rust function names.
+
+const EV_TS: str = "2026-07-09T18:30:00.123Z"
+
+priv fn ev_parse(json: str) -> std.json.Value needs { std.test.Asserts } {
+    match parse_line(std.bytes.of_str(json).view_of()) {
+        .Some(v) => v.clone(),
+        .None => {
+            std.test.fail_msg("not one JSON document: $json")
+            .Null
+        }
+    }
+}
+
+/// The value at a dotted path, or `.None` when a segment is absent.
+priv fn ev_find(json: str, path: str) -> Option<std.json.Value> needs { std.test.Asserts } {
+    let value = ev_parse(json)
+    for part in path.split(".") {
+        let next: std.json.Value = if value.is_array() {
+            match value.at_view(std.num.parse_u64(part) ?? std.u64.MAX) {
+                .Some(found) => found.to_owned(),
+                .None => return .None,
+            }
+        } else {
+            match value.get_view(part) {
+                .Some(found) => found.to_owned(),
+                .None => return .None,
+            }
+        }
+        value = move next
+    }
+    .Some(move value)
+}
+
+/// The value at `path` as compact JSON with sorted keys, so strings stay quoted and `null`
+/// differs from `"null"`; `<missing>` when absent.
+priv fn ev_raw(json: str, path: str) -> str needs { std.test.Asserts } {
+    match ev_find(json, path) {
+        .Some(v) => render(sorted(from_value(v)), false),
+        .None => "<missing>",
+    }
+}
+
+/// The string at `path`; anything else fails the test.
+priv fn ev_str(json: str, path: str) -> str needs { std.test.Asserts } {
+    if ev_find(json, path) is .Some(v) && v.as_str() is .Some(text) {
+        return text.clone()
+    }
+    std.test.fail_msg("no string at $path in $json")
+    ""
+}
+
+priv fn ev_len(json: str, path: str) -> u64 needs { std.test.Asserts } {
+    match ev_find(json, path) {
+        .Some(v) => v.len(),
+        .None => 0,
+    }
+}
+
+/// An object's keys, sorted and joined with commas.
+priv fn ev_keys(json: str, path: str) -> str needs { std.test.Asserts } {
+    let keys: Vec<str> = []
+    if ev_find(json, path) is .Some(v) && from_value(v) is .Obj(members) {
+        for member in members {
+            keys.push(member.key.clone())
+        }
+    }
+    keys.sort()
+    std.text.join(keys, ",")
+}
+
+priv fn ev_require(json: str, path: str, kind: str) needs { std.test.Asserts } {
+    let found: str = match ev_find(json, path) {
+        .Some(v) => match from_value(v) {
+            .Null => "null",
+            .Flag(_) => "bool",
+            .Num(n) => {
+                let parsed: Option<u64> = try std.num.parse_u64(n)
+                if parsed.is_some() { "uint" } else { "number" }
+            }
+            .Text(_) => "string",
+            .Arr(_) => "array",
+            .Obj(_) => "object",
+        },
+        .None => "missing",
+    }
+    std.test.assert_eq("type of $path in $json", found, kind.clone())
+}
+
+/// A field that may be absent or `null`, and otherwise has type `kind`.
+priv fn ev_optional(json: str, path: str, kind: str) needs { std.test.Asserts } {
+    let raw = ev_raw(json, path)
+    if raw != "<missing>" && raw != "null" {
+        ev_require(json, path, kind)
+    }
+}
+
+priv fn ev_check_strings(json: str, path: str) needs { std.test.Asserts } {
+    ev_require(json, path, "array")
+    for i in 0..ev_len(json, path) {
+        ev_require(json, "$path.$i", "string")
+    }
+}
+
+priv fn ev_check_cut(cut: str) needs { std.test.Asserts } {
+    for key in ["kind", "id", "ts", "agent", "text", "cwd"] {
+        ev_require(cut, key, "string")
+    }
+    ev_check_strings(cut, "tags")
+    let severity = ev_str(cut, "severity")
+    assert severity == "minor" || severity == "major" || severity == "blocker"
+    ev_optional(cut, "repo", "string")
+    ev_optional(cut, "evidence", "object")
+    ev_optional(cut, "evidence.cmd", "string")
+    ev_optional(cut, "evidence.stderr", "string")
+    ev_optional(cut, "evidence.note", "string")
+    let exit = ev_raw(cut, "evidence.exit")
+    if exit != "<missing>" && exit != "null" {
+        let parsed: Option<i64> = try std.num.parse_i64(exit)
+        assert parsed.is_some()
+    }
+}
+
+priv fn ev_check_item(item: str) needs { std.test.Asserts } {
+    ev_check_cut(item)
+    let status = ev_str(item, "status")
+    assert status == "open" || status == "resolved"
+    ev_optional(item, "resolution", "object")
+    let resolution = ev_raw(item, "resolution")
+    if resolution != "<missing>" && resolution != "null" {
+        ev_require(resolution, "ts", "string")
+        ev_require(resolution, "agent", "string")
+        ev_optional(resolution, "note", "string")
+    }
+}
+
+/// Exit 0, a silent stderr and a success envelope on stdout.
+priv fn ev_success(run: Run) needs { std.test.Asserts } {
+    assert run.stderr == ""
+    assert run.code == 0
+    ev_require(run.stdout, "ok", "bool")
+    assert ev_find(run.stdout, "data").is_some()
+    ev_require(run.stdout, "meta.contract", "uint")
+    ev_optional(run.stdout, "meta.file", "string")
+    ev_optional(run.stdout, "meta.agent_source", "string")
+    if ev_raw(run.stdout, "meta.warnings") != "<missing>" {
+        ev_check_strings(run.stdout, "meta.warnings")
+    }
+}
+
+priv fn ev_added(run: Run) needs { std.test.Asserts } {
+    ev_success(run)
+    ev_require(run.stdout, "data.changed", "bool")
+    ev_check_cut(ev_raw(run.stdout, "data.record"))
+}
+
+priv fn ev_resolved(run: Run) needs { std.test.Asserts } {
+    ev_success(run)
+    ev_require(run.stdout, "data.changed", "bool")
+    ev_check_item(ev_raw(run.stdout, "data.record"))
+}
+
+/// A failure envelope on stderr and nothing on stdout.
+priv fn ev_error(run: Run, exit: i64, code: str) needs { std.test.Asserts } {
+    assert run.code == exit
+    assert run.stdout == ""
+    assert ev_raw(run.stderr, "ok") == "false"
+    assert ev_str(run.stderr, "error.code") == code
+    ev_require(run.stderr, "error.message", "string")
+    assert ev_find(run.stderr, "error.details").is_some()
+    ev_require(run.stderr, "error.retryable", "bool")
+    assert !ev_str(run.stderr, "error.suggested_fix").is_empty()
+    assert ev_raw(run.stderr, "meta.contract") == "1"
+}
+
+/// `papercuts --file <file> <args>`.
+priv fn ev_run(dir: str, file: str, args: Vec<str>) -> Run
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError }
+{
+    let all: Vec<str> = ["--file", file.clone()]
+    for arg in args {
+        all.push(arg.clone())
+    }
+    run_args(dir, all)?
+}
+
+priv fn ev_add(dir: str, file: str, text: str) -> Run
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process, std.test.Asserts } fails { std.sys.IoError }
+{
+    let run = ev_run(dir, file, ["add", text.clone(), "--agent", "tester"])?
+    ev_added(run)
+    run
+}
+
+priv fn ev_read(file: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Malformed }
+{
+    std.sys.Fs.read_text(file)?
+}
+
+priv fn ev_repeat(unit: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push(unit)
+    }
+    out
+}
+
+/// Adds `input` as evidence to `file` and expects `expected` as the note, both in the reply
+/// and in the one line stored.
+priv fn ev_expect_note(dir: str, file: str, text: str, input: str, expected: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError, Malformed }
+{
+    let run = ev_run(dir, file, ["add", text.clone(), "--agent", "tester", "--evidence", input.clone()])?
+    ev_added(run)
+    assert ev_str(run.stdout, "data.record.evidence.note") == expected
+    assert ev_str(ev_read(file)?, "evidence.note") == expected
+}
+
+/// Runs a system tool that prepares a fixture.
+priv fn ev_tool(dir: str, program: str, args: Vec<str>)
+    needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError }
+{
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: dir.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000,
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    child.close_stdin()
+    let out = std.sys.IoChild.close(move child)?
+    assert out.stderr == ""
+    let ok: bool = match out.status {
+        .Code(n) => n == 0,
+        _ => false,
+    }
+    assert ok
+}
+
+test "add_evidence_flags_are_redacted_bounded_and_optional_fields_are_omitted" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let stderr_file = "$dir/stderr.txt"
+        let prefix = ev_repeat("x", 4095)
+        std.sys.write_text(stderr_file, "${prefix}éafter-boundary")?
+        let added = ev_run(dir, file, [
+            "add",
+            "tool failed",
+            "--agent",
+            "tester",
+            "--cmd",
+            "curl -H 'Authorization: Bearer abc123'",
+            "--exit",
+            "7",
+            "--stderr-file",
+            stderr_file.clone(),
+            "--evidence",
+            "API_KEY=sk_live_secret token: abc password='hunter2' ghp_AbCdEf0123456789GhIjKlMnOpQrStUv monkey=keep tokenized=keep",
+        ])?
+        ev_added(added)
+        assert ev_raw(added.stdout, "data.record.evidence.exit") == "7"
+        assert !ev_str(added.stdout, "data.record.evidence.cmd").contains("abc123")
+        let note = ev_str(added.stdout, "data.record.evidence.note")
+        assert !note.contains("sk_live_secret")
+        assert !note.contains("ghp_AbCdEf0123456789GhIjKlMnOpQrStUv")
+        assert note.contains("monkey=keep")
+        assert note.contains("tokenized=keep")
+        let stored_stderr = ev_str(added.stdout, "data.record.evidence.stderr")
+        assert stored_stderr.len() == 4095
+        assert !stored_stderr.contains("after-boundary")
+
+        let absent = ev_add(dir, "$dir/absent.jsonl", "no evidence")?
+        assert ev_raw(absent.stdout, "data.record.evidence") == "<missing>"
+
+        let missing = ev_run(
+            dir,
+            "$dir/missing-stderr.jsonl",
+            ["add", "missing stderr", "--stderr-file", "does-not-exist"],
+        )?
+        ev_error(missing, 66, "not_found")
+        assert ev_str(missing.stderr, "error.message").starts_with("stderr evidence file not found:")
+        assert ev_str(missing.stderr, "error.suggested_fix").contains("--stderr-file PATH")
+        drop_sandbox(dir)?
+    }
+}
+
+test "padded_standalone_base64_is_redacted_in_stdout_and_jsonl" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let tokens: Vec<str> = [
+            "AbCdEf0123456789GhIjKlMnOpQrStUvWxYz+/=",
+            "ZyXwVu9876543210TsRqPoNmLkJiHgFeDcBa+/==",
+        ]
+        for i in 0..tokens.len() {
+            let added = ev_run(
+                dir,
+                file,
+                ["add", "padded token $i", "--agent", "tester", "--evidence", tokens[i].clone()],
+            )?
+            ev_added(added)
+            assert ev_str(added.stdout, "data.record.evidence.note") == "<redacted>"
+            assert !added.stdout.contains(tokens[i])
+        }
+
+        let lines = ev_read(file)?.lines()
+        assert lines.len() == tokens.len()
+        for i in 0..tokens.len() {
+            assert ev_str(lines[i], "evidence.note") == "<redacted>"
+            assert !lines[i].contains(tokens[i])
+            assert !ev_parse(lines[i]).encode().contains(tokens[i])
+        }
+
+        let generic = "CONFIG_TOKEN=AbCdEf0123456789GhIjKlMnOpQrStUvWxYz+/"
+        let added = ev_run(
+            dir,
+            file,
+            ["add", "generic assignment", "--agent", "tester", "--evidence", generic],
+        )?
+        ev_added(added)
+        assert ev_str(added.stdout, "data.record.evidence.note") == "CONFIG_TOKEN=<redacted>"
+        drop_sandbox(dir)?
+    }
+}
+
+test "long_single_category_tokens_are_redacted_without_redacting_prose_words" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let lowercase = "qjvmskuegxndiwobhtcylrpzfaeqjnwk"
+        let padded = "qjvmskuegxndiwobhtcylrpzfaeqjnwk=="
+        let input = "token $lowercase padded $padded antidisestablishmentarianism pneumonoultramicroscopicsilicovolcanoconiosis"
+        let expected = "token <redacted> padded <redacted> antidisestablishmentarianism pneumonoultramicroscopicsilicovolcanoconiosis"
+        ev_expect_note(dir, "$dir/cuts.jsonl", "lowercase credential", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "padded_base64_crossing_stderr_storage_boundary_leaves_no_prefix" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let stderr_file = "$dir/stderr.txt"
+        let token = "AbCdEf0123456789GhIjKlMnOpQrStUvWxYz+/=="
+        let filler = ev_repeat("p", 4085)
+        std.sys.write_text(stderr_file, "$filler $token")?
+        let added = ev_run(
+            dir,
+            "$dir/cuts.jsonl",
+            ["add", "boundary token", "--agent", "tester", "--stderr-file", stderr_file.clone()],
+        )?
+        ev_added(added)
+        assert ev_str(added.stdout, "data.record.evidence.stderr") == "$filler <redacted>"
+        drop_sandbox(dir)?
+    }
+}
+
+test "leading_hyphen_evidence_and_resolve_note_work_through_binary" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let added = ev_run(dir, file, [
+            "add",
+            "hyphen evidence",
+            "--agent",
+            "tester",
+            "--cmd",
+            "--tool --flag with spaces",
+            "--evidence",
+            "--detail with spaces",
+        ])?
+        ev_added(added)
+        assert ev_str(added.stdout, "data.record.evidence.cmd") == "--tool --flag with spaces"
+        assert ev_str(added.stdout, "data.record.evidence.note") == "--detail with spaces"
+
+        let id = ev_str(added.stdout, "data.record.id")
+        let resolved = ev_run(
+            dir,
+            file,
+            ["resolve", id, "--agent", "fixer", "--note", "--retry after timeout"],
+        )?
+        ev_resolved(resolved)
+        assert ev_str(resolved.stdout, "data.record.resolution.note") == "--retry after timeout"
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redaction_handles_boundary_headers_unicode_json_and_cli_options" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let stderr_file = "$dir/stderr.txt"
+        let secret = "boundary-secret-value"
+        let quoted_secret = "quoted-secret-value"
+        let header_secret = "header-secret-value"
+        let url = "https://example.test/a/AbCdEf0123456789GhIjKlMnOpQrStUv"
+        let path = "/tmp/AbCdEf0123456789GhIjKlMnOpQrStUv.log"
+        let filler = ev_repeat("x", 4070)
+        std.sys.write_text(stderr_file, "$filler\nAuthorization: Basic $secret\ncontext=kept")?
+        let added = ev_run(dir, file, [
+            "add",
+            "tool failed",
+            "--agent",
+            "tester",
+            "--stderr-file",
+            stderr_file.clone(),
+            "--cmd",
+            "tool --api-key $secret --path /tmp/harmless",
+            "--evidence",
+            "\"api_key\"\u{2003}:\u{2002}\"$quoted_secret\" authorization\u{2003}:\u{2002}Bearer $header_secret url=$url path=$path",
+        ])?
+        ev_added(added)
+        let stored = ev_read(file)?
+        let cmd = ev_str(added.stdout, "data.record.evidence.cmd")
+        let note = ev_str(added.stdout, "data.record.evidence.note")
+        let stderr = ev_str(added.stdout, "data.record.evidence.stderr")
+        assert !cmd.contains(secret)
+        assert !note.contains(quoted_secret)
+        assert !stderr.contains(secret)
+        assert !added.stdout.contains(secret)
+        assert !stored.contains(secret)
+
+        let secret_prefix: str = secret[0..8].clone()
+        assert !stderr.contains(secret_prefix)
+        assert !added.stdout.contains(secret_prefix)
+        assert !stored.contains(secret_prefix)
+
+        assert !note.contains(header_secret)
+        assert note.split("<redacted>").len() == 3
+        assert note.contains(url)
+        assert note.contains(path)
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_common_compound_names_in_stdout_and_jsonl" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = "DB_PASSWORD=value-one client_secret=value-two \"access_token\":\"value-three\" --client-secret value-four api_key=value-five monkey=keep keynotes=keep tokenized=keep"
+        let expected = "DB_PASSWORD=<redacted> client_secret=<redacted> \"access_token\":\"<redacted>\" --client-secret <redacted> api_key=<redacted> monkey=keep keynotes=keep tokenized=keep"
+        ev_expect_note(dir, "$dir/cuts.jsonl", "compound names", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_lowercase_compound_credential_keys_in_stdout_and_jsonl" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = "clientsecret=short-value accesskey=short-value authtoken=short-value dbpassword=also-short monkey=keep keynotes=keep tokenized=keep"
+        let expected = "clientsecret=<redacted> accesskey=<redacted> authtoken=<redacted> dbpassword=<redacted> monkey=keep keynotes=keep tokenized=keep"
+        ev_expect_note(dir, "$dir/cuts.jsonl", "lowercase compound names", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_common_camel_case_credential_keys_in_stdout_and_jsonl" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = r#"{"accessToken":"one","refreshToken":"two","clientSecret":"three","apiKey":"four","dbPassword":"five","sessionToken":"six","consumerSecret":"seven","privateKey":"eight","RefreshToken":"nine"} --accessToken ten monkey=keep keynotes=keep tokenized=keep"#
+        let expected = r#"{"accessToken":"<redacted>","refreshToken":"<redacted>","clientSecret":"<redacted>","apiKey":"<redacted>","dbPassword":"<redacted>","sessionToken":"<redacted>","consumerSecret":"<redacted>","privateKey":"<redacted>","RefreshToken":"<redacted>"} --accessToken <redacted> monkey=keep keynotes=keep tokenized=keep"#
+        ev_expect_note(dir, "$dir/cuts.jsonl", "camel case names", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_acronym_compound_credential_keys_in_stdout_and_jsonl" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = r#"DBPassword=one SSHKey=two APISecret=three "DBPassword":"four" --SSHKey five"#
+        let expected = r#"DBPassword=<redacted> SSHKey=<redacted> APISecret=<redacted> "DBPassword":"<redacted>" --SSHKey <redacted>"#
+        ev_expect_note(dir, "$dir/cuts.jsonl", "acronym names", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_sensitive_file_and_path_values_unless_an_option_value_is_structural" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = r#"password_file=hunter2 "token_path":"short" DB_PASSWORD_FILE=hunter2 --password-file /tmp/x --token-path src/token.txt --client-secret-file ./secret.txt --password-file hunter2 --token-path short --client-secret-file short"#
+        let expected = r#"password_file=<redacted> "token_path":"<redacted>" DB_PASSWORD_FILE=<redacted> --password-file /tmp/x --token-path src/token.txt --client-secret-file ./secret.txt --password-file <redacted> --token-path <redacted> --client-secret-file <redacted>"#
+        ev_expect_note(dir, "$dir/cuts.jsonl", "file path matrix", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_preserves_sensitive_named_file_and_path_options" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = "--password-file /tmp/x --token-path src/token.txt --client-secret-file ./secret.txt --client-secret value"
+        let expected = "--password-file /tmp/x --token-path src/token.txt --client-secret-file ./secret.txt --client-secret <redacted>"
+        ev_expect_note(dir, "$dir/cuts.jsonl", "file option names", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_slash_base64_but_keeps_structural_paths_and_urls" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let base64 = "Q2hhbmdlTWVOb3RVcmxPclBhdGgxMjM0NTY3ODkw+/=="
+        let posix_path = "/var/tmp/AbCdEf0123456789GhIjKlMnOpQrStUv.log"
+        let windows_path = r"C:\\Temp\\AbCdEf0123456789GhIjKlMnOpQrStUv.log"
+        let url = "https://example.test/a/AbCdEf0123456789GhIjKlMnOpQrStUv"
+        let source_path = "src/cache/AbCdEf0123456789GhIjKlMnOpQrStUv.json"
+        let relative_path = "docs/notes/AbCdEf0123456789GhIjKlMnOpQrStUv.md"
+        let schemeless_url = "example.test/path/AbCdEf0123456789GhIjKlMnOpQrStUv"
+        let input = "payload=$base64 posix=$posix_path windows=$windows_path url=$url source=$source_path relative=$relative_path host=$schemeless_url"
+        let expected = "payload=<redacted> posix=$posix_path windows=$windows_path url=$url source=$source_path relative=$relative_path host=$schemeless_url"
+        ev_expect_note(dir, "$dir/cuts.jsonl", "base64 evidence", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_escaped_quoted_values_and_url_userinfo_in_stdout_and_jsonl" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = r#"api_key="odd\"tail-secret" access_token="even\\"safe endpoint=https://user:credential@host.test/path fallback=http://user:credential@host.test/path"#
+        let expected = r#"api_key="<redacted>" access_token="<redacted>"safe endpoint=https://<redacted>@host.test/path fallback=http://<redacted>@host.test/path"#
+        ev_expect_note(dir, "$dir/cuts.jsonl", "quoted evidence", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_token_only_url_userinfo_in_stdout_and_jsonl" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = "git clone https://ghp_AbCdEf0123456789GhIjKlMnOpQrStUv@github.com/acme/private.git"
+        let expected = "git clone https://<redacted>@github.com/acme/private.git"
+        ev_expect_note(dir, "$dir/cuts.jsonl", "token URL", input, expected)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_preserves_url_query_fragment_tails_and_closing_quotes" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = "url=https://example.test/?access_token=value-one&safe=tail#fragment authorization=Bearer \"value-two\"&safe=tail#fragment bearer \"value-three\"&safe=tail"
+        let expected = "url=https://example.test/?access_token=<redacted>&safe=tail#fragment authorization=<redacted>&safe=tail#fragment bearer \"<redacted>\"&safe=tail"
+        let added = ev_run(
+            dir,
+            "$dir/cuts.jsonl",
+            ["add", "query tails", "--agent", "tester", "--evidence", input],
+        )?
+        ev_added(added)
+        assert ev_str(added.stdout, "data.record.evidence.note") == expected
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_authorization_variants_without_boundary_false_positives" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let input = "authorization=Bearer secret&safe=tail authorization=Bearer \"secret\"&safe=tail authorization=Basic secret&safe=tail authorization=Basic \"secret\"&safe=tail \"authorization\":\"Bearer secret\" notAuthorization=keep"
+        let expected = "authorization=<redacted>&safe=tail authorization=<redacted>&safe=tail authorization=<redacted>&safe=tail authorization=<redacted>&safe=tail \"authorization\":\"<redacted>\" notAuthorization=keep"
+        let added = ev_run(
+            dir,
+            "$dir/cuts.jsonl",
+            ["add", "authorization variants", "--agent", "tester", "--evidence", input],
+        )?
+        ev_added(added)
+        assert ev_str(added.stdout, "data.record.evidence.note") == expected
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_redacts_short_authorization_credentials_across_forms" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let cases: Vec<(str, str)> = [
+            (
+                "--authorization Basic short --safe kept",
+                "--authorization <redacted> --safe kept",
+            ),
+            (
+                "--authorization Bearer short --safe kept",
+                "--authorization <redacted> --safe kept",
+            ),
+            (
+                "authorization=Token short&safe=kept",
+                "authorization=<redacted>&safe=kept",
+            ),
+            (
+                "\"authorization\":\"Digest short\"&safe=kept",
+                "\"authorization\":\"<redacted>\"&safe=kept",
+            ),
+            (
+                "\u{200b}authorization\u{200b}＝\u{200b}Bearer short&safe=kept Authorization\u{200b}：\u{200b}Token short --safe kept",
+                "\u{200b}authorization\u{200b}＝\u{200b}<redacted>&safe=kept Authorization\u{200b}：\u{200b}<redacted> --safe kept",
+            ),
+        ]
+        for i in 0..cases.len() {
+            ev_expect_note(
+                dir,
+                "$dir/authorization-$i.jsonl",
+                "authorization form $i",
+                cases[i].0,
+                cases[i].1,
+            )?
+        }
+        drop_sandbox(dir)?
+    }
+}
+
+test "stderr_file_requires_a_regular_file_and_follows_regular_file_symlinks" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let target = "$dir/stderr.txt"
+        let link = "$dir/stderr-link.txt"
+        std.sys.write_text(target, "ordinary stderr")?
+        ev_tool(dir, "ln", ["-s", target.clone(), link.clone()])?
+        let added = ev_run(dir, file, ["add", "symlink evidence", "--stderr-file", link.clone()])?
+        ev_added(added)
+        assert ev_str(added.stdout, "data.record.evidence.stderr") == "ordinary stderr"
+
+        let fifo = "$dir/stderr.fifo"
+        ev_tool(dir, "mkfifo", [fifo.clone()])?
+        let command = test_command(
+            dir,
+            ["--file", file.clone(), "add", "fifo evidence", "--stderr-file", fifo.clone()],
+            [],
+        )
+        // A blocked FIFO read runs into this budget and fails the run.
+        command.timeout_ns = 1_000_000_000
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+        child.close_stdin()
+        let out = std.sys.IoChild.close(move child)?
+        let code: i64 = match out.status {
+            .Code(n) => n.to_i64(),
+            _ => -1,
+        }
+        let rejected = Run { code: code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+        ev_error(rejected, 65, "invalid_input")
+        assert ev_str(rejected.stderr, "error.message").contains("not a regular file")
+        assert ev_str(rejected.stderr, "error.suggested_fix").contains("FIFOs and devices")
+        drop_sandbox(dir)?
+    }
+}
+
+test "stderr_file_errors_are_structured_and_specific" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+
+        let oversized = "$dir/oversized.txt"
+        std.sys.write_text(oversized, ev_repeat("x", 1_048_577))?
+        let too_big = ev_run(dir, file, ["add", "bad evidence", "--stderr-file", oversized.clone()])?
+        ev_error(too_big, 65, "invalid_input")
+        assert ev_str(too_big.stderr, "error.message").contains("exceeds the 1048576-byte read limit")
+        assert ev_str(too_big.stderr, "error.suggested_fix").contains("smaller stderr file")
+
+        let invalid_utf8 = "$dir/invalid-utf8.txt"
+        std.sys.Fs.write(invalid_utf8, [255])?
+        let garbled = ev_run(dir, file, ["add", "bad evidence", "--stderr-file", invalid_utf8.clone()])?
+        ev_error(garbled, 65, "invalid_input")
+        assert ev_str(garbled.stderr, "error.message").contains("not valid UTF-8")
+        assert ev_str(garbled.stderr, "error.suggested_fix").contains("UTF-8 stderr file")
+
+        let directory = "$dir/stderr-directory"
+        std.sys.Fs.create_dir(directory)?
+        let on_directory = ev_run(dir, file, ["add", "bad evidence", "--stderr-file", directory.clone()])?
+        ev_error(on_directory, 65, "invalid_input")
+        assert ev_str(on_directory.stderr, "error.message").contains("not a regular file")
+        assert ev_str(on_directory.stderr, "error.suggested_fix").contains("regular UTF-8 file")
+
+        let link = "$dir/stderr-directory-link"
+        ev_tool(dir, "ln", ["-s", directory.clone(), link.clone()])?
+        let on_link = ev_run(dir, file, ["add", "bad evidence", "--stderr-file", link.clone()])?
+        ev_error(on_link, 65, "invalid_input")
+        assert ev_str(on_link.stderr, "error.message").contains("not a regular file")
+        assert ev_str(on_link.stderr, "error.suggested_fix").contains("FIFOs and devices")
+
+        let unreadable = "$dir/unreadable.txt"
+        std.sys.write_text(unreadable, "stderr")?
+        ev_tool(dir, "chmod", ["000", unreadable.clone()])?
+        let denied = ev_run(dir, file, ["add", "bad evidence", "--stderr-file", unreadable.clone()])?
+        ev_tool(dir, "chmod", ["600", unreadable.clone()])?
+        ev_error(denied, 77, "permission_denied")
+        assert ev_str(denied.stderr, "error.message").starts_with("permission denied reading stderr evidence file")
+        assert ev_str(denied.stderr, "error.suggested_fix").contains("Grant read permission")
+        drop_sandbox(dir)?
+    }
+}
+
+test "evidence_and_resolve_response_shapes_are_exactly_compatible" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        // A repository marker, so `repo` is a path here rather than `null`.
+        std.sys.Fs.create_dir("$dir/.git")?
+        let file = "$dir/cuts.jsonl"
+        let added = ev_add(dir, file, "no evidence")?
+        let another = ev_run(dir, file, ["add", "another", "--agent", "tester"])?
+        assert ev_keys(another.stdout, "data") == "changed,record"
+        assert ev_keys(another.stdout, "data.record") == "agent,cwd,id,kind,repo,severity,tags,text,ts"
+        assert ev_raw(another.stdout, "data.record.evidence") == "<missing>"
+        let log = ev_read(file)?.lines()[0].clone()
+        assert render(sorted(from_value(ev_parse(log))), false) == ev_raw(added.stdout, "data.record")
+
+        let partial = ev_run(dir, file, ["add", "partial evidence", "--agent", "tester", "--exit", "1"])?
+        ev_added(partial)
+        assert ev_keys(partial.stdout, "data.record.evidence") == "exit"
+
+        let added_id = ev_str(added.stdout, "data.record.id")
+        let one = ev_run(dir, file, ["resolve", added_id.clone()])?
+        assert ev_keys(one.stdout, "data") == "changed,record"
+        let one_record = ev_raw(one.stdout, "data.record")
+        assert ev_keys(one.stdout, "data.record")
+            == "agent,cwd,id,kind,repo,resolution,severity,status,tags,text,ts"
+        assert ev_str(one_record, "kind") == "cut"
+        assert ev_str(one_record, "id") == added_id
+        assert ev_str(one_record, "ts") == EV_TS
+        assert ev_str(one_record, "agent") == "tester"
+        assert ev_str(one_record, "text") == "no evidence"
+        assert ev_raw(one_record, "tags") == "[]"
+        assert ev_str(one_record, "severity") == "minor"
+        assert ev_str(one_record, "cwd") == ev_str(added.stdout, "data.record.cwd")
+        assert ev_raw(one_record, "repo") == ev_raw(added.stdout, "data.record.repo")
+        assert ev_str(one_record, "status") == "resolved"
+        assert ev_raw(one_record, "resolution")
+            == r#"{"agent":"unknown","note":null,"ts":"2026-07-09T18:30:00.123Z"}"#
+
+        let second = ev_str(partial.stdout, "data.record.id")
+        let third = ev_add(dir, file, "third")?
+        let third_id = ev_str(third.stdout, "data.record.id")
+        let many = ev_run(dir, file, ["resolve", second.clone(), third_id.clone()])?
+        assert ev_keys(many.stdout, "data") == "changed,records"
+        ev_require(many.stdout, "data.records", "array")
+        assert ev_len(many.stdout, "data.records") == 2
+        let seen: Vec<str> = []
+        for i in 0..2 {
+            let record = ev_raw(many.stdout, "data.records.$i")
+            assert ev_str(record, "kind") == "cut"
+            assert ev_str(record, "status") == "resolved"
+            assert ev_str(record, "severity") == "minor"
+            assert ev_raw(record, "tags") == "[]"
+            assert ev_str(record, "ts") == EV_TS
+            assert ev_str(record, "agent") == "tester"
+            assert ev_str(record, "resolution.ts") == EV_TS
+            assert ev_str(record, "resolution.agent") == "unknown"
+            assert ev_raw(record, "resolution.note") == "null"
+            let id = ev_str(record, "id")
+            seen.push(id.clone())
+            let keys = ev_keys(many.stdout, "data.records.$i")
+            if id == second {
+                assert keys == "agent,cwd,evidence,id,kind,repo,resolution,severity,status,tags,text,ts"
+                assert ev_str(record, "text") == "partial evidence"
+                assert ev_str(record, "cwd") == ev_str(partial.stdout, "data.record.cwd")
+                assert ev_raw(record, "repo") == ev_raw(partial.stdout, "data.record.repo")
+                assert ev_raw(record, "evidence") == r#"{"exit":1}"#
+            } else if id == third_id {
+                assert keys == "agent,cwd,id,kind,repo,resolution,severity,status,tags,text,ts"
+                assert ev_str(record, "text") == "third"
+                assert ev_str(record, "cwd") == ev_str(third.stdout, "data.record.cwd")
+                assert ev_raw(record, "repo") == ev_raw(third.stdout, "data.record.repo")
+                assert ev_raw(record, "evidence") == "<missing>"
+            } else {
+                std.test.fail_msg("unexpected resolved record $id")
+            }
+        }
+        // Both requested records, not one of them twice.
+        assert seen.contains(second.clone())
+        assert seen.contains(third_id.clone())
+        drop_sandbox(dir)?
+    }
+}
+
+test "duplicate_add_warns_that_later_evidence_was_cut" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let first = ev_run(dir, file, ["add", "same", "--agent", "tester", "--evidence", "first"])?
+        ev_added(first)
+        let second = ev_run(dir, file, ["add", "same", "--agent", "tester", "--evidence", "later"])?
+        ev_added(second)
+        assert ev_raw(second.stdout, "data.changed") == "false"
+        assert ev_str(second.stdout, "data.record.id") == ev_str(first.stdout, "data.record.id")
+        assert ev_len(second.stdout, "meta.warnings") == 1
+        let warning = ev_str(second.stdout, "meta.warnings.0")
+        assert warning.starts_with("duplicate_cut:")
+        assert warning.contains("later evidence was not stored")
+        assert ev_str(second.stdout, "data.record.evidence.note") == "first"
+        assert ev_read(file)?.lines().len() == 1
+        drop_sandbox(dir)?
+    }
+}
+
+test "duplicate_add_without_evidence_preserves_pre_range_warning" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        ev_add(dir, file, "same")?
+        let no_evidence = ev_add(dir, file, "same")?
+        assert ev_raw(no_evidence.stdout, "meta.warnings")
+            == r#"["duplicate papercut; existing record returned"]"#
+        drop_sandbox(dir)?
+    }
+}
+
+test "add_resolution_text_warns_without_blocking" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let added = ev_add(dir, "$dir/cuts.jsonl", "  RESOLVED: fixed")?
+        assert ev_raw(added.stdout, "data.changed") == "true"
+        let found = false
+        for i in 0..ev_len(added.stdout, "meta.warnings") {
+            let warning = ev_str(added.stdout, "meta.warnings.$i")
+            if warning.starts_with("resolution_text:") && warning.contains("papercuts resolve <id>") {
+                found = true
+            }
+        }
+        assert found
+        drop_sandbox(dir)?
+    }
+}
+
+test "every_command_success_envelope_deserializes" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let added = ev_add(dir, file, "first cut")?
+        assert ev_raw(added.stdout, "ok") == "true"
+        assert ev_raw(added.stdout, "data.changed") == "true"
+        assert ev_str(added.stdout, "data.record.ts") == EV_TS
+        assert ev_str(added.stdout, "meta.agent_source") == "flag"
+
+        let listed = ev_run(dir, file, ["list", "--status", "all"])?
+        ev_success(listed)
+        ev_require(listed.stdout, "data.items", "array")
+        for i in 0..ev_len(listed.stdout, "data.items") {
+            ev_check_item(ev_raw(listed.stdout, "data.items.$i"))
+        }
+        ev_require(listed.stdout, "data.total", "uint")
+        ev_require(listed.stdout, "data.truncated", "bool")
+        assert ev_raw(listed.stdout, "data.count") == "1"
+
+        let id = ev_str(added.stdout, "data.record.id")
+        let resolved = ev_run(dir, file, ["resolve", id, "--agent", "fixer", "--note", "fixed"])?
+        ev_resolved(resolved)
+        assert ev_raw(resolved.stdout, "data.changed") == "true"
+        assert ev_str(resolved.stdout, "data.record.status") == "resolved"
+        assert ev_str(resolved.stdout, "data.record.resolution.note") == "fixed"
+
+        let doctor = ev_run(dir, file, ["doctor"])?
+        ev_success(doctor)
+        ev_require(doctor.stdout, "data.findings", "array")
+        for i in 0..ev_len(doctor.stdout, "data.findings") {
+            ev_require(doctor.stdout, "data.findings.$i.line", "uint")
+            ev_require(doctor.stdout, "data.findings.$i.kind", "string")
+            ev_require(doctor.stdout, "data.findings.$i.message", "string")
+        }
+        assert ev_raw(doctor.stdout, "data.healthy") == "true"
+        assert ev_raw(doctor.stdout, "data.checked_lines") == "2"
+
+        let schema = run_args(dir, ["schema"])?
+        ev_success(schema)
+        assert ev_raw(schema.stdout, "data.contract") == "1"
+        assert ev_str(schema.stdout, "data.exit_codes.74") == "I/O error"
+        assert ev_raw(schema.stdout, "data.commands.doctor.read_only") == "true"
+        assert ev_str(schema.stdout, "data.commands.add.flags.--stderr-file").contains("4096")
+        assert ev_str(schema.stdout, "data.commands.resolve.output.two_or_more")
+            == "{changed,records:[...]}; IDs are canonicalized, sorted, and duplicate inputs collapse; mixed already-resolved IDs warn with a sorted count/list"
+        // The Rust `exit_code_map()`: a code shared by two errors keeps the later description.
+        assert ev_raw(schema.stdout, "data.exit_codes")
+            == r#"{"0":"success or empty result","1":"doctor findings","2":"invalid arguments","65":"invalid input data including ambiguous ID","66":"missing explicit file or unknown ID","70":"internal error","74":"I/O error","75":"lock timeout; retryable","77":"permission denied","78":"configuration error"}"#
+        drop_sandbox(dir)?
+    }
+}

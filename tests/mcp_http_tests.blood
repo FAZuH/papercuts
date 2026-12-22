@@ -1,0 +1,871 @@
+namespace papercuts
+
+// The `POST /mcp` transport, driven over loopback against the built binary.
+
+const MCP_TOKEN: str = "test-token-that-is-long-enough"
+const MCP_PING: str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+const MCP_PING_2: str = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#
+
+priv linear struct McpServer {
+    child: std.sys.IoChild
+    addr: std.sys.SocketAddr
+}
+
+priv struct McpHeader {
+    name: str
+    value: str
+}
+
+priv struct McpResponse {
+    status: u64
+    headers: Vec<McpHeader>
+    body: str
+    /// The log file as it was once this response had arrived; `.None` when absent.
+    store: Option<Vec<u8>>
+}
+
+priv struct McpRequest {
+    method: str
+    path: str
+    headers: Vec<str>
+    body: str
+    chunked: bool = false
+}
+
+/// One client connection and the bytes received but not yet consumed.
+priv linear struct McpConn {
+    fd: std.os.Fd
+    addr: std.sys.SocketAddr
+    rx: std.bytes.Bytes
+}
+
+/// The environment override that sets the token file variable.
+priv fn mcp_token_env(path: str) -> Vec<str> {
+    ["PAPERCUTS_AUTH_TOKEN_FILE=$path"]
+}
+
+priv fn mcp_token_flag(path: str) -> Vec<str> {
+    ["--auth-token-file", path.clone()]
+}
+
+priv fn mcp_write_token(dir: str, contents: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/token.txt"
+    std.sys.write_text(path, contents)?
+    path
+}
+
+priv fn mcp_parse_bound_addr(line: str) -> std.sys.SocketAddr fails { McpTestError } {
+    let parts = line.split("http://")
+    if parts.len() < 2 {
+        fail mcp_fail("bad bound address line: $line")
+    }
+    let rest: str = parts[1].trim()
+    while rest.ends_with("/mcp") {
+        rest = rest[0..rest.len() - 4].clone()
+    }
+    try {
+        std.sys.SocketAddr.parse(rest.trim())?
+    } catch {
+        std.Malformed { .. } => fail mcp_fail("bad bound address line: $line"),
+    }
+}
+
+/// The first stderr line, waiting at most five seconds for each piece of it.
+priv fn mcp_first_stderr_line(mut child: std.sys.IoChild) -> str fails { std.sys.IoError, McpTestError } {
+    let seen = std.bytes.Bytes.new()
+    loop {
+        let count = child.read_stderr_within(mut seen, 5_000_000_000)?
+        let text = std.text.from_utf8_lossy(seen.view_of())
+        if text.contains("\n") {
+            return text.split("\n")[0].clone()
+        }
+        if count == 0 {
+            fail mcp_fail("server did not print its bound address: $text")
+        }
+    }
+}
+
+priv fn mcp_check_started(mut child: std.sys.IoChild) -> std.sys.SocketAddr fails { std.sys.IoError, McpTestError } {
+    let line = mcp_first_stderr_line(mut child)?
+    let addr = mcp_parse_bound_addr(line)?
+    if child.try_wait()?.is_some() {
+        fail mcp_fail("server exited during startup: $line")
+    }
+    addr
+}
+
+priv fn mcp_spawn(dir: str, extra_args: Vec<str>, overrides: Vec<str>) -> McpServer
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process }
+    fails { std.sys.IoError, McpTestError }
+{
+    let args: Vec<str> = ["mcp", "--http", "--bind", "127.0.0.1:0"]
+    for arg in extra_args {
+        args.push(arg.clone())
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = std.sys.spawn_io(test_command(dir, args, overrides), options)?
+    let addr: std.sys.SocketAddr = try {
+        mcp_check_started(mut child)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.IoError { kind: kind, path: path.clone() }
+        }
+        McpTestError { message } => {
+            std.sys.IoChild.abort(move child)
+            fail mcp_fail(message)
+        }
+    }
+    McpServer { child: move child, addr: addr }
+}
+
+priv fn mcp_stop(move server: McpServer) needs { std.sys.Process } {
+    let McpServer { child, addr: _ } = move server
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn mcp_connect(addr: std.sys.SocketAddr) -> McpConn needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    McpConn { fd: move fd, addr: addr, rx: std.bytes.Bytes.new() }
+}
+
+priv fn mcp_disconnect(move conn: McpConn) needs { std.sys.Net } {
+    let McpConn { fd, addr: _, rx: _ } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits up to ten seconds for the socket, then appends what it holds; zero means closed.
+priv fn mcp_receive(mut conn: McpConn) -> u64
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, McpTestError }
+{
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000_000))?
+    std.sys.Poll.close(mut poller)?
+    if ready == 0 {
+        fail mcp_fail("timed out reading the response")
+    }
+    std.sys.Net.recv_upto(conn.fd, mut conn.rx, 65_536)?
+}
+
+priv fn mcp_consume(mut conn: McpConn, count: u64) -> str {
+    let taken = std.text.from_utf8_lossy(conn.rx.view_range(0, count))
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(conn.rx.view_range(count, conn.rx.len()))
+    conn.rx = move rest
+    taken
+}
+
+/// The next line without its `\r\n`.
+priv fn mcp_read_line(mut conn: McpConn) -> str
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, McpTestError }
+{
+    loop {
+        for i in 0..conn.rx.len() {
+            if conn.rx.byte(i) == '\n' {
+                let line = mcp_consume(mut conn, i + 1)
+                return line.replace("\r", "").replace("\n", "")
+            }
+        }
+        if mcp_receive(mut conn)? == 0 {
+            fail mcp_fail("connection closed in the middle of a response")
+        }
+    }
+}
+
+priv fn mcp_read_exact(mut conn: McpConn, count: u64) -> str
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, McpTestError }
+{
+    while conn.rx.len() < count {
+        if mcp_receive(mut conn)? == 0 {
+            fail mcp_fail("connection closed before the whole body arrived")
+        }
+    }
+    mcp_consume(mut conn, count)
+}
+
+priv fn mcp_header(response: McpResponse, name: str) -> Option<str> {
+    for header in response.headers {
+        if ascii_lower(header.name) == ascii_lower(name) {
+            return .Some(header.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn mcp_read_response(mut conn: McpConn, method: str) -> McpResponse
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, McpTestError }
+{
+    let status_line = mcp_read_line(mut conn)?
+    let words = status_line.split(" ")
+    if words.len() < 2 {
+        fail mcp_fail("bad status line: $status_line")
+    }
+    let response = McpResponse { status: 0, headers: [], body: "", store: .None }
+    try {
+        response.status = std.num.parse_u64(words[1])?
+    } catch {
+        std.Malformed { .. } => fail mcp_fail("bad status line: $status_line"),
+        std.Overflow => fail mcp_fail("bad status line: $status_line"),
+    }
+    loop {
+        let line = mcp_read_line(mut conn)?
+        if line.is_empty() {
+            break
+        }
+        let colon: u64 = try {
+            line.find(":")?
+        } catch {
+            NotFound => fail mcp_fail("bad header line: $line"),
+        }
+        response.headers.push(McpHeader {
+            name: line[0..colon].clone().trim(),
+            value: line[colon + 1..line.len()].clone().trim(),
+        })
+    }
+    let length: u64 = 0
+    if method != "HEAD" && mcp_header(response, "content-length") is .Some(value) {
+        length = std.num.parse_u64(value) ?? 0
+    }
+    response.body = mcp_read_exact(mut conn, length)?
+    response
+}
+
+priv fn mcp_send(conn: McpConn, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(conn.fd, data)?
+}
+
+priv fn mcp_write_request(
+    conn: McpConn,
+    method: str,
+    path: str,
+    headers: Vec<str>,
+    body: str,
+    close: bool,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let request: str = "$method $path HTTP/1.1\r\nHost: ${conn.addr.text()}\r\n"
+    if close {
+        request.push("Connection: close\r\n")
+    }
+    request.push("Content-Length: ${body.len()}\r\n")
+    for header in headers {
+        request.push("$header\r\n")
+    }
+    request.push("\r\n")
+    mcp_send(conn, std.bytes.of_str(request).view_of())?
+    mcp_send(conn, std.bytes.of_str(body).view_of())?
+}
+
+priv fn mcp_write_chunked(conn: McpConn, path: str, headers: Vec<str>, chunk: str)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let request: str = "POST $path HTTP/1.1\r\nHost: ${conn.addr.text()}\r\nTransfer-Encoding: chunked\r\n"
+    for header in headers {
+        request.push("$header\r\n")
+    }
+    request.push("\r\n")
+    let size = chunk.len()
+    let hex: str = ""
+    loop {
+        let digit: str = "0123456789abcdef"[size % 16..size % 16 + 1].clone()
+        digit.push(hex)
+        hex = move digit
+        size = size / 16
+        if size == 0 {
+            break
+        }
+    }
+    request.push("$hex\r\n$chunk\r\n0\r\n\r\n")
+    mcp_send(conn, std.bytes.of_str(request).view_of())?
+}
+
+priv fn mcp_roundtrip(mut conn: McpConn, dir: str, request: McpRequest, close: bool) -> McpResponse
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, McpTestError }
+{
+    if request.chunked {
+        mcp_write_chunked(conn, request.path, request.headers, request.body)?
+    } else {
+        mcp_write_request(conn, request.method, request.path, request.headers, request.body, close)?
+    }
+    let response = mcp_read_response(mut conn, request.method)?
+    let log = "$dir/data/log.jsonl"
+    if std.sys.Fs.exists(log)? {
+        response.store = .Some(std.sys.Fs.read(log)?)
+    }
+    response
+}
+
+/// Sends each request on its own connection, or all of them on one when `keep_alive`.
+priv fn mcp_exchange(addr: std.sys.SocketAddr, dir: str, requests: Vec<McpRequest>, keep_alive: bool) -> Vec<McpResponse>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, McpTestError }
+{
+    let responses: Vec<McpResponse> = []
+    if keep_alive {
+        let conn = mcp_connect(addr)?
+        defer mcp_disconnect(move conn)
+        for request in requests {
+            responses.push(mcp_roundtrip(mut conn, dir, request, false)?)
+        }
+    } else {
+        for request in requests {
+            let conn = mcp_connect(addr)?
+            defer mcp_disconnect(move conn)
+            responses.push(mcp_roundtrip(mut conn, dir, request, true)?)
+        }
+    }
+    responses
+}
+
+/// Starts a server, runs the exchange and stops the server before returning: a failed
+/// `assert` skips `defer`, so no test may assert while its server is still running.
+priv fn mcp_session(
+    dir: str,
+    extra_args: Vec<str>,
+    overrides: Vec<str>,
+    requests: Vec<McpRequest>,
+    keep_alive: bool,
+) -> Vec<McpResponse>
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, McpTestError }
+{
+    let server = mcp_spawn(dir, extra_args, overrides)?
+    defer mcp_stop(move server)
+    let responses = mcp_exchange(server.addr, dir, requests, keep_alive)?
+    if responses.len() != requests.len() {
+        fail mcp_fail("a request went unanswered")
+    }
+    responses
+}
+
+priv fn mcp_get(method: str, path: str) -> McpRequest {
+    McpRequest { method: method.clone(), path: path.clone(), headers: [], body: "" }
+}
+
+/// `auth` is the `Authorization` value; empty sends no header.
+priv fn mcp_post_raw(path: str, content_type: str, body: str, auth: str) -> McpRequest {
+    let headers: Vec<str> = ["Content-Type: $content_type"]
+    if !auth.is_empty() {
+        headers.push("Authorization: $auth")
+    }
+    McpRequest { method: "POST", path: path.clone(), headers: headers, body: body.clone() }
+}
+
+priv fn mcp_post_json(path: str, body: str, auth: str) -> McpRequest {
+    mcp_post_raw(path, "application/json", body, auth)
+}
+
+priv fn mcp_filled(prefix: str, fill: u8, length: u64) -> str fails { Malformed } {
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    bytes.push_str(prefix)
+    while bytes.len() < length {
+        bytes.push_byte(fill)
+    }
+    bytes.to_str()?
+}
+
+/// Runs the binary with no input and fails when it has not exited within five seconds.
+priv fn mcp_run_expecting_exit(dir: str, args: Vec<str>, overrides: Vec<str>) -> Run
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process }
+    fails { std.sys.IoError, McpTestError }
+{
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = std.sys.spawn_io(test_command(dir, args, overrides), options)?
+    let exited: bool = try {
+        child.wait_within(5_000_000_000)?.is_some()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exited {
+        std.sys.IoChild.abort(move child)
+        fail mcp_fail("process did not exit in time")
+    }
+    let out = std.sys.IoChild.close(move child)?
+    let code: i64 = match out.status {
+        .Code(n) => n.to_i64(),
+        _ => -1,
+    }
+    Run { code: code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+test "http_initialize_and_tools_list_succeed_without_token" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let requests: Vec<McpRequest> = [
+            mcp_post_json(
+                "/mcp",
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+                "",
+            ),
+            mcp_post_json("/mcp", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, ""),
+        ]
+        let responses = mcp_session(dir, [], [], requests, false)?
+
+        let init = responses[0].clone()
+        assert init.status == 200
+        assert mcp_header(init, "content-type") == .Some("application/json")
+        assert mcp_raw(init.body, "result.protocolVersion") == r#""2025-06-18""#
+        assert mcp_raw(init.body, "result.serverInfo.name") == r#""papercuts""#
+
+        let tools = responses[1].clone()
+        assert tools.status == 200
+        let names = mcp_column(tools.body, "result.tools", "name")?
+        assert std.text.join(names, ",") == r#""papercuts_add","papercuts_list","papercuts_resolve","papercuts_doctor","papercuts_schema""#
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_add_then_list_round_trip_over_post_mcp" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let requests: Vec<McpRequest> = [
+            mcp_post_json(
+                "/mcp",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"papercuts_add","arguments":{"text":"http round trip cut","agent":"tester","severity":"major","tags":["http"]}}}"#,
+                "",
+            ),
+            mcp_post_json(
+                "/mcp",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"papercuts_list","arguments":{}}}"#,
+                "",
+            ),
+        ]
+        let responses = mcp_session(dir, [], [], requests, false)?
+
+        let added = responses[0].clone()
+        assert added.status == 200
+        assert mcp_raw(added.body, "result.isError") == "false"
+        assert mcp_raw(added.body, "result.structuredContent.record.text") == r#""http round trip cut""#
+        let record_id = mcp_str(added.body, "result.structuredContent.record.id")?
+
+        let listed = responses[1].clone()
+        assert listed.status == 200
+        assert mcp_raw(listed.body, "result.structuredContent.count") == "1"
+        assert mcp_str(listed.body, "result.structuredContent.items.0.id")? == record_id
+        assert mcp_raw(listed.body, "result.structuredContent.items.0.text") == r#""http round trip cut""#
+        assert listed.store.is_some()
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_notification_without_id_returns_202_empty_and_leaves_store_absent" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let responses = mcp_session(dir, [], [], [mcp_post_json("/mcp", notification, "")], false)?
+
+        assert responses[0].status == 202
+        assert responses[0].body.is_empty()
+        assert responses[0].store.is_none()
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_get_mcp_returns_405" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let responses = mcp_session(dir, [], [], [mcp_get("GET", "/mcp")], false)?
+
+        assert responses[0].status == 405
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_post_to_wrong_path_returns_404" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let responses = mcp_session(dir, [], [], [mcp_post_json("/not-mcp", MCP_PING, "")], false)?
+
+        assert responses[0].status == 404
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_wrong_content_type_returns_415" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let responses = mcp_session(dir, [], [], [mcp_post_raw("/mcp", "text/plain", MCP_PING, "")], false)?
+
+        assert responses[0].status == 415
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_content_type_with_parameters_is_accepted" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let request = McpRequest {
+            method: "POST",
+            path: "/mcp",
+            headers: ["content-type: Application/JSON; charset=utf-8"],
+            body: MCP_PING,
+        }
+        let responses = mcp_session(dir, [], [], [request], false)?
+
+        assert responses[0].status == 200
+        assert mcp_raw(responses[0].body, "id") == "1"
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_oversized_body_returns_413" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let exact = mcp_filled(MCP_PING, ' ', 1_048_576)?
+        let body = mcp_filled("", 'a', 1_048_576 + 8192)?
+        let requests: Vec<McpRequest> = [
+            mcp_post_raw("/mcp", "application/json", exact, ""),
+            mcp_post_raw("/mcp", "application/json", body, ""),
+            mcp_post_json("/mcp", MCP_PING_2, ""),
+        ]
+        let responses = mcp_session(dir, [], [], requests, false)?
+
+        assert responses[0].status == 200
+        assert responses[1].status == 413
+        assert responses[2].status == 200
+        assert mcp_raw(responses[2].body, "id") == "2"
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_unparseable_and_non_object_bodies_delegate_to_handle_with_200" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let requests: Vec<McpRequest> = [
+            mcp_post_raw("/mcp", "application/json", "not json", ""),
+            mcp_post_raw("/mcp", "application/json", "[1,2,3]", ""),
+        ]
+        let responses = mcp_session(dir, [], [], requests, false)?
+
+        assert responses[0].status == 200
+        assert mcp_raw(responses[0].body, "error.code") == "-32700"
+        assert responses[1].status == 200
+        assert mcp_raw(responses[1].body, "error.code") == "-32600"
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_missing_and_wrong_token_return_401_and_leave_store_unchanged" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "  $MCP_TOKEN  \nsecond line ignored\n")?
+        let add_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"papercuts_add","arguments":{"text":"authorized cut","agent":"tester"}}}"#
+        let requests: Vec<McpRequest> = [
+            mcp_post_json("/mcp", add_body, "Bearer $MCP_TOKEN"),
+            mcp_post_json("/mcp", add_body, ""),
+            mcp_post_json("/mcp", add_body, "Bearer wrong-token-that-is-long-enough"),
+        ]
+        let responses = mcp_session(dir, mcp_token_flag(token_path), [], requests, false)?
+
+        assert responses[0].status == 200
+        let before: Vec<u8> = responses[0].store.clone() ?? []
+        assert !before.is_empty()
+
+        let missing = responses[1].clone()
+        assert missing.status == 401
+        assert mcp_header(missing, "www-authenticate") == .Some("Bearer")
+        assert missing.body == "unauthorized"
+
+        let wrong = responses[2].clone()
+        assert wrong.status == 401
+        assert mcp_header(wrong, "www-authenticate") == .Some("Bearer")
+        assert wrong.body == "unauthorized"
+
+        let after: Vec<u8> = wrong.store.clone() ?? []
+        assert after == before
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_bearer_scheme_is_case_insensitive" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "$MCP_TOKEN\n")?
+        let requests: Vec<McpRequest> = [mcp_post_json("/mcp", MCP_PING, "bearer $MCP_TOKEN")]
+        let responses = mcp_session(dir, mcp_token_flag(token_path), [], requests, false)?
+
+        assert responses[0].status == 200
+        assert mcp_raw(responses[0].body, "id") == "1"
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_token_from_env_var_is_enforced" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "$MCP_TOKEN\n")?
+        let requests: Vec<McpRequest> = [
+            mcp_post_json("/mcp", MCP_PING, ""),
+            mcp_post_json("/mcp", MCP_PING, "Bearer $MCP_TOKEN"),
+        ]
+        let responses = mcp_session(dir, [], mcp_token_env(token_path), requests, false)?
+
+        assert responses[0].status == 401
+        assert responses[1].status == 200
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_nonloopback_bind_without_token_fails_startup_before_listening" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+
+        let output = mcp_run_expecting_exit(dir, ["mcp", "--http", "--bind", "0.0.0.0:0"], [])?
+
+        assert output.code != 0
+        assert output.code == 78
+        assert output.stderr.contains("loopback")
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_missing_token_file_fails_startup" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+
+        let output = mcp_run_expecting_exit(
+            dir,
+            ["mcp", "--http", "--bind", "127.0.0.1:0", "--auth-token-file", "@D/no-such-token.txt"],
+            [],
+        )?
+
+        assert output.code != 0
+        assert output.code == 74
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_short_token_file_fails_startup_without_leaking_token" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "abc123xyz\n")?
+
+        let output = mcp_run_expecting_exit(
+            dir,
+            ["mcp", "--http", "--bind", "127.0.0.1:0", "--auth-token-file", token_path],
+            [],
+        )?
+
+        assert output.code != 0
+        assert output.code == 78
+        assert !output.stderr.contains("abc123xyz")
+        assert !output.stdout.contains("abc123xyz")
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_bind_and_auth_token_flags_without_http_fail_startup" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "$MCP_TOKEN\n")?
+
+        let bind_output = mcp_run_expecting_exit(dir, ["mcp", "--bind", "127.0.0.1:8787"], [])?
+        assert bind_output.code != 0
+        assert bind_output.code == 78
+
+        let token_output = mcp_run_expecting_exit(dir, ["mcp", "--auth-token-file", token_path], [])?
+        assert token_output.code != 0
+        assert token_output.code == 78
+        drop_sandbox(dir)?
+    }
+}
+
+test "stdio_mcp_ignores_auth_token_env_without_http" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+
+        let output = mcp_run_expecting_exit(dir, ["mcp"], mcp_token_env("@D/no-such-token.txt"))?
+
+        std.test.assert_msg(output.code == 0, "stderr: ${output.stderr}")
+        assert output.stdout.is_empty()
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_check_order_path_then_method_then_auth_then_content_type" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "$MCP_TOKEN\n")?
+        let requests: Vec<McpRequest> = [
+            mcp_get("GET", "/not-mcp"),
+            mcp_get("GET", "/mcp"),
+            mcp_post_raw("/mcp", "text/plain", "{}", ""),
+            mcp_post_raw("/mcp", "text/plain", "{}", "Bearer $MCP_TOKEN"),
+        ]
+        let responses = mcp_session(dir, mcp_token_flag(token_path), [], requests, false)?
+
+        assert responses[0].status == 404
+        assert responses[1].status == 405
+        assert responses[2].status == 401
+        assert responses[3].status == 415
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_empty_auth_token_env_is_ignored" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let requests: Vec<McpRequest> = [mcp_post_json("/mcp", MCP_PING, "")]
+        let responses = mcp_session(dir, [], mcp_token_env(""), requests, false)?
+
+        assert responses[0].status == 200
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_token_flag_takes_precedence_over_env" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let flag_token_path = "$dir/flag-token.txt"
+        std.sys.write_text(flag_token_path, "flag-token-that-is-long-enough\n")?
+        let env_token_path = mcp_write_token(dir, "env-token-that-is-long-enough\n")?
+        let requests: Vec<McpRequest> = [
+            mcp_post_json("/mcp", MCP_PING, "Bearer env-token-that-is-long-enough"),
+            mcp_post_json("/mcp", MCP_PING, "Bearer flag-token-that-is-long-enough"),
+        ]
+        let responses = mcp_session(
+            dir,
+            mcp_token_flag(flag_token_path),
+            mcp_token_env(env_token_path),
+            requests,
+            false,
+        )?
+
+        assert responses[0].status == 401
+        assert responses[1].status == 200
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_authorization_header_name_is_case_insensitive" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "$MCP_TOKEN\n")?
+        let request = McpRequest {
+            method: "POST",
+            path: "/mcp",
+            headers: ["content-type: application/json", "authorization: Bearer $MCP_TOKEN"],
+            body: MCP_PING,
+        }
+        let responses = mcp_session(dir, mcp_token_flag(token_path), [], [request], false)?
+
+        assert responses[0].status == 200
+        assert mcp_raw(responses[0].body, "id") == "1"
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_no_id_tools_call_returns_202_and_leaves_store_absent" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let call = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"papercuts_add","arguments":{"text":"no id cut","agent":"tester"}}}"#
+        let responses = mcp_session(dir, [], [], [mcp_post_json("/mcp", call, "")], false)?
+
+        assert responses[0].status == 202
+        assert responses[0].body.is_empty()
+        assert responses[0].store.is_none()
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_head_mcp_returns_405" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let responses = mcp_session(dir, [], [], [mcp_get("HEAD", "/mcp")], false)?
+
+        assert responses[0].status == 405
+        assert responses[0].body.is_empty()
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_keep_alive_two_requests_on_one_connection" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let requests: Vec<McpRequest> = [mcp_post_json("/mcp", MCP_PING, ""), mcp_post_json("/mcp", MCP_PING_2, "")]
+        let responses = mcp_session(dir, [], [], requests, true)?
+
+        assert responses[0].status == 200
+        assert mcp_raw(responses[0].body, "id") == "1"
+        assert responses[1].status == 200
+        assert mcp_raw(responses[1].body, "id") == "2"
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_keep_alive_after_chunked_early_error" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let chunked = McpRequest {
+            method: "POST",
+            path: "/mcp",
+            headers: ["Content-Type: text/plain"],
+            body: MCP_PING,
+            chunked: true,
+        }
+        let requests: Vec<McpRequest> = [chunked, mcp_post_json("/mcp", MCP_PING_2, "")]
+        let responses = mcp_session(dir, [], [], requests, true)?
+
+        assert responses[0].status == 415
+        assert responses[1].status == 200
+        assert mcp_raw(responses[1].body, "id") == "2"
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_oversized_body_on_401_path_completes_and_server_recovers" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "$MCP_TOKEN\n")?
+        let body = mcp_filled("", 'a', 1_048_576 + 8192)?
+        let requests: Vec<McpRequest> = [
+            mcp_post_raw("/mcp", "application/json", body, ""),
+            mcp_post_json("/mcp", MCP_PING_2, "Bearer $MCP_TOKEN"),
+        ]
+        let responses = mcp_session(dir, mcp_token_flag(token_path), [], requests, false)?
+
+        assert responses[0].status == 401
+        assert responses[1].status == 200
+        assert mcp_raw(responses[1].body, "id") == "2"
+        assert responses[1].store.is_none()
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_exactly_16_char_token_is_accepted" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let token_path = mcp_write_token(dir, "0123456789abcdef\n")?
+        let requests: Vec<McpRequest> = [mcp_post_json("/mcp", MCP_PING, "Bearer 0123456789abcdef")]
+        let responses = mcp_session(dir, mcp_token_flag(token_path), [], requests, false)?
+
+        assert responses[0].status == 200
+        assert mcp_raw(responses[0].body, "id") == "1"
+        drop_sandbox(dir)?
+    }
+}
+
+test "http_token_file_directory_fails_startup" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+
+        let output = mcp_run_expecting_exit(
+            dir,
+            ["mcp", "--http", "--bind", "127.0.0.1:0", "--auth-token-file", "@D"],
+            [],
+        )?
+
+        assert output.code != 0
+        assert output.code == 74
+        drop_sandbox(dir)?
+    }
+}

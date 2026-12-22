@@ -1,0 +1,43 @@
+namespace papercuts
+
+test "redacts quoted json keys with unicode whitespace" {
+    let value = "quoted-secret-value"
+    let header = "header-secret-value"
+    match sensitive_key("\"api_key\"\u{2003}:\u{2002}value", 0) {
+        .Some(key) => {
+            assert key.end == 9
+            assert key.kind == KeyKind.Key
+            assert !key.option
+            assert !key.named_path
+        }
+        .None => std.test.fail_msg("expected a sensitive key"),
+    }
+    let input = "\"api_key\"\u{2003}:\u{2002}\"$value\""
+    assert redact_evidence(input) == "\"api_key\"\u{2003}:\u{2002}\"<redacted>\""
+    let output = redact_evidence(
+        "\"api_key\"\u{2003}:\u{2002}\"$value\" authorization\u{2003}:\u{2002}Bearer $header url=https://example.test/a/b",
+    )
+    assert !output.contains(value)
+    assert !output.contains(header)
+}
+
+// 8 default seeds of 25 cases each: 200 cases.
+test "generated secret values never survive redaction" (seed: u64) {
+    let secrets: Vec<str> = ["hunter2hunter", "correcthorsebattery", "letmein12345678", "samplevalue99"]
+    let rng = std.rand.seeded(seed)
+    for _ in 0..25 {
+        let kind = rng.below(4)
+        let secret = secrets[rng.below(secrets.len())].clone()
+        let input: str = if kind == 0 {
+            "tool failed password=$secret retry"
+        } else if kind == 1 {
+            "header Authorization: Bearer $secret end"
+        } else if kind == 2 {
+            "\"api_key\":\"$secret\""
+        } else {
+            "request --token $secret --verbose"
+        }
+        let output = redact_evidence(input)
+        std.test.assert_eq("secret survived redaction: $input -> $output", output.contains(secret), false)
+    }
+}

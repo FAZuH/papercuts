@@ -1,0 +1,43 @@
+namespace papercuts
+
+priv fn list_t_item(tags: Vec<str>) -> ListItem {
+    ListItem {
+        cut: CutRecord {
+            id: "pc_000000000000",
+            ts: "2026-08-22T00:00:00Z",
+            agent: "tester",
+            text: "text",
+            tags: tags.clone(),
+            severity: .Minor,
+            cwd: "/tmp",
+            repo: .None,
+            evidence: .None,
+        },
+        resolution: .None,
+    }
+}
+
+test "table columns stay fixed when output is piped" {
+    let items: Vec<ListItem> = [list_t_item(["cli", "grep"])]
+    let (text, tags) = table_column_widths(.None, items)
+    assert text == TEXT_WIDTH_DEFAULT
+    assert tags == TAGS_WIDTH_MAX
+}
+
+test "table text takes remaining terminal width" {
+    let used = FIXED_WIDTH + GUTTER_WIDTH
+    let items: Vec<ListItem> = [list_t_item(["cli", "grep"])]
+    let (text, tags) = table_column_widths(.Some(120), items)
+    assert text == 120 - used - 8
+    assert tags == 8
+    let (empty_text, empty_tags) = table_column_widths(.Some(200), [])
+    assert empty_text == 200 - used - 4
+    assert empty_tags == 4
+}
+
+test "table text clamps on narrow terminals" {
+    let items: Vec<ListItem> = [list_t_item(["a-very-long-tag-list"])]
+    let (text, tags) = table_column_widths(.Some(60), items)
+    assert text == TEXT_WIDTH_MIN
+    assert tags == 20
+}

@@ -1,0 +1,182 @@
+namespace papercuts
+
+// Each property runs 25 cases per seed: 200 cases over the 8 default seeds.
+
+priv fn http_t_string(mut rng: std.rand.Rng, alphabet: Vec<str>, min: u64, max: u64) -> str {
+    let out: str = ""
+    for _ in 0..(min + rng.below(max - min + 1)) {
+        out.push(alphabet[rng.below(alphabet.len())])
+    }
+    out
+}
+
+priv fn http_t_pick(mut rng: std.rand.Rng, choices: Vec<str>) -> str {
+    choices[rng.below(choices.len())].clone()
+}
+
+/// ASCII `s` with the byte at `index` replaced by `with`.
+priv fn http_t_replace_at(s: str, index: u64, with: str) -> str {
+    let out: str = s[0..index].clone()
+    out.push(with)
+    out.push(s[index + 1..s.len()])
+    out
+}
+
+test "bind error preserves io kind" {
+    let addr = std.sys.SocketAddr.localhost(8787).text()
+    let denied = net_error(std.sys.IoError { kind: .Denied, path: "denied" }, addr)
+    assert denied.code == "permission_denied"
+    assert denied.exit_code == 77
+
+    // An error that carries no `errno`.
+    let plain = net_error(std.sys.IoError { kind: .Other { code: 0 }, path: "boom" }, addr)
+    assert plain.code == "io_error"
+    assert plain.exit_code == 74
+}
+
+test "tokens equal holds iff tokens identical" (seed: u64) {
+    let alphabet: Vec<str> = ["a", "b", "0", "1"]
+    let rng = std.rand.seeded(seed)
+    for _ in 0..25 {
+        let a = http_t_string(mut rng, alphabet, 0, 20)
+        let kind = rng.below(4)
+        let position = rng.below(21)
+        let replacement = http_t_pick(mut rng, alphabet)
+        let b: str = a.clone()
+        if kind == 1 {
+            if b.is_empty() {
+                b.push(replacement)
+            } else {
+                let index = position % b.len()
+                let changed: str = if b[index..index + 1] == replacement {
+                    if replacement == "a" { "b" } else { "a" }
+                } else {
+                    replacement.clone()
+                }
+                b = http_t_replace_at(b, index, changed)
+            }
+        } else if kind == 2 {
+            while b.len() < 9 {
+                b.push("a")
+            }
+            let last = b.len() - 1
+            let changed: str = if b[last..b.len()] == "a" { "b" } else { "a" }
+            b = http_t_replace_at(b, last, changed)
+        } else if kind == 3 {
+            while b.len() < 8 {
+                b.push("a")
+            }
+            b.push(replacement)
+        }
+        std.test.assert_eq("a=$a b=$b", tokens_equal(a, b), a == b)
+    }
+}
+
+test "authorization accepted iff bearer scheme separator and exact token" (seed: u64) {
+    let alphabet: Vec<str> = ["a", "b", "0", "1"]
+    let rng = std.rand.seeded(seed)
+    for _ in 0..25 {
+        let expected = http_t_string(mut rng, alphabet, 1, 8)
+        let scheme = http_t_pick(mut rng, ["Bearer", "bearer", "BEARER", "Basic", "Bear", ""])
+        let separator = http_t_pick(mut rng, [" ", "  ", "\t", ""])
+        let kind = rng.below(7)
+        let position = rng.below(9)
+        let credential: str = if kind == 0 {
+            expected.clone()
+        } else if kind == 1 {
+            "wrong-token"
+        } else if kind == 2 {
+            "${expected}x"
+        } else if kind == 3 {
+            expected[0..expected.len() - 1].clone()
+        } else if kind == 4 {
+            "$expected "
+        } else if kind == 5 {
+            ""
+        } else {
+            let index = position % expected.len()
+            let changed: str = if expected[index..index + 1] == "a" { "b" } else { "a" }
+            http_t_replace_at(expected, index, changed)
+        }
+        let header = "$scheme$separator$credential"
+        let bearer = scheme == "Bearer" || scheme == "bearer" || scheme == "BEARER"
+        let want = bearer && !separator.is_empty() && credential.trim() == expected
+        let accepted: bool = match bearer_credential(header) {
+            .Some(token) => tokens_equal(token, expected),
+            .None => false,
+        }
+        std.test.assert_eq("expected=$expected header=$header", accepted, want)
+    }
+}
+
+test "load auth token ok iff first line trimmed at least 16 chars" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc } {
+        let token_alphabet: Vec<str> = ["a", "b", "0", "1", "\u{e9}", "\u{fc}"]
+        let second_alphabet: Vec<str> = ["z", "9", "\u{e9}", "\u{fc}"]
+        let lengths: Vec<u64> = [0, 1, 8, 14, 15, 15, 16, 16, 17, 17, 20]
+        let dir = new_sandbox()?
+        let path = "$dir/token"
+        let rng = std.rand.seeded(seed)
+        for _ in 0..25 {
+            let pool_size = rng.below(21)
+            let length = lengths[rng.below(lengths.len())]
+            let token: str = ""
+            let chars: u64 = 0
+            for i in 0..pool_size {
+                let next = http_t_pick(mut rng, token_alphabet)
+                if i < length {
+                    token.push(next)
+                    chars += 1
+                }
+            }
+            let leading = http_t_pick(mut rng, ["", " ", "  ", "\t", " \t "])
+            let trailing = http_t_pick(mut rng, ["", " ", "  ", "\t"])
+            let ending = rng.below(4)
+            let second = http_t_string(mut rng, second_alphabet, 0, 24)
+            let invalid = rng.below(10)
+
+            let content = std.bytes.Bytes.new()
+            if invalid == 2 {
+                content.push_byte(255)
+            }
+            content.push_str("$leading$token$trailing")
+            if ending == 0 {
+                content.push_str("\n")
+                content.push_str(second)
+            } else if ending == 1 {
+                content.push_str("\r\n")
+                content.push_str(second)
+            } else if ending == 3 {
+                content.push_str("\n")
+            }
+            if invalid == 1 {
+                content.push_byte(255)
+                content.push_byte(254)
+            }
+            std.sys.Fs.write_atomic(path, content.view_of())?
+
+            // The pieces fix the oracle: the trimmed first line is `token`, unless the file
+            // is not UTF-8.
+            let valid = invalid != 1 && invalid != 2
+            let shown = "pool=$pool_size length=$length token=$token ending=$ending invalid=$invalid"
+            let result = try load_auth_token(path)
+            match result {
+                .Ok(loaded) => {
+                    std.test.assert_eq("accepted: $shown", valid && chars >= 16, true)
+                    std.test.assert_eq("value: $shown", loaded.clone(), token)
+                }
+                .Err(error) => {
+                    std.test.assert_eq("refused: $shown", valid && chars >= 16, false)
+                    if valid && chars >= 8 {
+                        let details = render(error.details, false)
+                        let rendered = "${error.code} ${error.message} $details ${error.suggested_fix}"
+                        if rendered.contains(token) {
+                            std.test.fail_msg("token leaked into error rendering: $shown: $rendered")
+                        }
+                    }
+                }
+            }
+        }
+        drop_sandbox(dir)?
+    }
+}
