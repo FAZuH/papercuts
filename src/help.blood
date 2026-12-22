@@ -1,0 +1,141 @@
+namespace papercuts
+
+// Help text, printed verbatim.
+
+const HELP_ROOT: str = r##"A tiny CLI for AI agents to log the papercuts they hit during work.
+
+Usage: papercuts [OPTIONS] <COMMAND>
+
+Commands:
+  add      File a papercut ('-' reads text from stdin)
+  list     List papercuts (default: open only, severity-first then newest)
+  resolve  Mark one or more papercuts resolved
+  schema   Print the machine contract for self-orientation
+  doctor   Validate the log file (diagnose-only)
+  mcp      Run the MCP server on stdio, or over HTTP with --http (tools: add/list/resolve/doctor/schema)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --file <PATH>  Explicit log file; overrides discovery; relative paths resolve against cwd
+      --pretty       Pretty-print JSON output; no-op for raw formats
+  -h, --help         Print help
+  -V, --version      Print version
+"##
+
+const HELP_ADD: str = r##"File a papercut ('-' reads text from stdin)
+
+Usage: papercuts add [OPTIONS] [TEXT]
+
+Arguments:
+  [TEXT]  Papercut text; '-' reads from stdin
+
+Options:
+      --agent <AGENT>        Agent name; overrides detection and PAPERCUTS_AGENT
+      --file <PATH>          Explicit log file; overrides discovery; relative paths resolve against cwd
+      --pretty               Pretty-print JSON output; no-op for raw formats
+      --tag <TAGS>           Tag; repeatable
+      --severity <SEVERITY>  How much it hurt; drives the severity-first sort [default: minor] [possible values: minor, major, blocker]
+      --cmd <TEXT>           Command that failed
+      --exit <N>             Command exit status
+      --stderr-file <PATH>   Read regular UTF-8 PATH (<=1 MiB); best-effort redaction; store sanitized value <=4096 bytes
+      --evidence <TEXT>      Additional evidence or filing note
+      --dry-run              Validate and print the record without appending
+  -h, --help                 Print help
+"##
+
+const HELP_LIST: str = r##"List papercuts (default: open only, severity-first then newest)
+
+Usage: papercuts list [OPTIONS]
+
+Options:
+      --file <PATH>          Explicit log file; overrides discovery; relative paths resolve against cwd
+      --status <STATUS>      Filter by status [default: open] [possible values: open, resolved, all]
+      --agent <AGENT>        Filter by exact agent name
+      --pretty               Pretty-print JSON output; no-op for raw formats
+      --tag <TAG>            Filter by tag
+      --severity <SEVERITY>  Filter by severity [possible values: minor, major, blocker]
+      --since <SINCE>        Only cuts at or after this instant; full RFC3339, Nd, or Nh
+      --limit <LIMIT>        Max items to show [default: 50]
+      --format <FORMAT>      json envelope, or raw md/table for humans [default: json] [possible values: json, md, table]
+  -h, --help                 Print help
+"##
+
+const HELP_RESOLVE: str = r##"Mark one or more papercuts resolved
+
+Usage: papercuts resolve [OPTIONS] <ID>...
+
+Arguments:
+  <ID>...  One or more IDs or unique prefixes
+
+Options:
+      --file <PATH>    Explicit log file; overrides discovery; relative paths resolve against cwd
+      --note <NOTE>    Resolution note; leading hyphens accepted
+      --agent <AGENT>  Agent name; overrides detection and PAPERCUTS_AGENT
+      --pretty         Pretty-print JSON output; no-op for raw formats
+      --dry-run        Show what would change without appending
+  -h, --help           Print help
+"##
+
+const HELP_SCHEMA: str = r##"Print the machine contract for self-orientation
+
+Usage: papercuts schema [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]  Which slice of the contract to print [default: all] [possible values: all, record, error, exit-codes]
+
+Options:
+      --file <PATH>  Explicit log file; overrides discovery; relative paths resolve against cwd
+      --pretty       Pretty-print JSON output; no-op for raw formats
+  -h, --help         Print help
+"##
+
+const HELP_DOCTOR: str = r##"Validate the log file (diagnose-only)
+
+Usage: papercuts doctor [OPTIONS]
+
+Options:
+      --file <PATH>  Explicit log file; overrides discovery; relative paths resolve against cwd
+      --pretty       Pretty-print JSON output; no-op for raw formats
+  -h, --help         Print help
+"##
+
+const HELP_MCP: str = r##"Run the MCP server on stdio, or over HTTP with --http (tools: add/list/resolve/doctor/schema)
+
+Usage: papercuts mcp [OPTIONS]
+
+Options:
+      --file <PATH>             Explicit log file; overrides discovery; relative paths resolve against cwd
+      --http                    Serve JSON-RPC over HTTP POST /mcp instead of stdio
+      --bind <ADDR>             HTTP bind address (default 127.0.0.1:8787); requires --http
+      --pretty                  Pretty-print JSON output; no-op for raw formats
+      --auth-token-file <PATH>  File whose first line is the HTTP bearer token; requires --http
+  -h, --help                    Print help
+"##
+
+const HELP_HELP: str = r##"Print this message or the help of the given subcommand(s)
+
+Usage: papercuts help [COMMAND]...
+
+Arguments:
+  [COMMAND]...  Print help for the subcommand(s)
+"##
+
+pub fn help_text(command: str) -> str {
+    if command == "add" || command == "log" {
+        HELP_ADD
+    } else if command == "list" {
+        HELP_LIST
+    } else if command == "resolve" {
+        HELP_RESOLVE
+    } else if command == "schema" {
+        HELP_SCHEMA
+    } else if command == "doctor" {
+        HELP_DOCTOR
+    } else if command == "mcp" {
+        HELP_MCP
+    } else if command == "help" {
+        HELP_HELP
+    } else {
+        HELP_ROOT
+    }
+}

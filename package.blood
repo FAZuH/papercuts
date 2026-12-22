@@ -1,0 +1,6 @@
+Package {
+    name: "papercuts"
+    version: "0.1.2"
+    entry: "papercuts.main"
+    ffi: Ffi {}
+}

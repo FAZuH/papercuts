@@ -1,0 +1,241 @@
+namespace papercuts
+
+const STDERR_INPUT_LIMIT: u64 = 1_048_576
+const TEXT_LIMIT: u64 = 10_000
+
+pub struct AddArgs {
+    text: Option<str> = .None
+    agent: Option<str> = .None
+    tags: Vec<str> = []
+    severity: Severity = .Minor
+    cmd: Option<str> = .None
+    exit_code: Option<i32> = .None
+    stderr_file: Option<str> = .None
+    evidence: Option<str> = .None
+    dry_run: bool = false
+}
+
+pub fn is_blank(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(d.c) {
+            return false
+        }
+        i += d.len
+    }
+    true
+}
+
+priv fn too_big(path: str) -> AppError {
+    invalid_input(
+        "stderr evidence file exceeds the $STDERR_INPUT_LIMIT-byte read limit: $path",
+        "Pass a smaller stderr file to --stderr-file PATH; stored sanitized stderr is capped at 4096 bytes.",
+    )
+}
+
+priv fn read_stderr(path: str) -> str needs { std.os.Libc } fails { AppError } {
+    // Non-blocking, so a writerless FIFO is rejected instead of hanging the open.
+    let fd: std.os.Fd = try {
+        std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+    } catch {
+        std.os.Errno { code } => fail from_evidence_file(code, path),
+    }
+    defer std.os.close_quiet(move fd)
+    // The handle, not a second path lookup, is what gets validated.
+    let regular = false
+    let size: i64 = 0
+    try {
+        let st = fd.fstat()?
+        regular = (std.sys.stat_mode(st) & 61440u16) == 32768u16
+        size = std.sys.stat_size(st)
+    } catch {
+        std.os.Errno { code } => fail from_evidence_file(code, path),
+    }
+    if !regular {
+        fail invalid_input(
+            "stderr evidence path is not a regular file: $path",
+            "Pass a regular UTF-8 file to --stderr-file PATH; FIFOs and devices are not accepted.",
+        )
+    }
+    if size.to_u64() > STDERR_INPUT_LIMIT {
+        fail too_big(path)
+    }
+    let bytes = std.bytes.Bytes.new()
+    try {
+        read_to_end(fd, STDERR_INPUT_LIMIT, mut bytes)?
+    } catch {
+        std.os.Errno { code } => fail from_evidence_file(code, path),
+    }
+    if bytes.len() > STDERR_INPUT_LIMIT {
+        fail too_big(path)
+    }
+    try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => fail invalid_input(
+            "stderr file is not valid UTF-8: $path",
+            "Pass a UTF-8 stderr file with --stderr-file PATH.",
+        ),
+    }
+}
+
+priv fn redacted(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => .Some(redact_evidence(v)),
+        .None => .None,
+    }
+}
+
+priv fn build_evidence(args: AddArgs) -> Option<Evidence> needs { std.os.Libc } fails { AppError } {
+    let stderr: Option<str> = if args.stderr_file is .Some(path) {
+        Option<str>.Some(truncate_utf8(redact_evidence(read_stderr(path)?), 4096))
+    } else {
+        Option<str>.None
+    }
+    if args.cmd.is_none() && args.exit_code.is_none() && stderr.is_none() && args.evidence.is_none() {
+        return Option<Evidence>.None
+    }
+    Option<Evidence>.Some(Evidence {
+        cmd: redacted(args.cmd),
+        exit: args.exit_code,
+        stderr: stderr,
+        note: redacted(args.evidence),
+    })
+}
+
+priv fn stdin_is_terminal() -> bool needs { std.os.Libc } {
+    try {
+        let _ = std.os.term_winsize(0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } fails { AppError } {
+    let input = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut input)? > 0 {}
+    } catch {
+        std.sys.IoError { kind, .. } => fail from_errno(io_code(std.sys.IoError { kind: kind, path: "" }), "stdin"),
+    }
+    try {
+        input.to_str()?
+    } catch {
+        std.Malformed { .. } => fail invalid_input(
+            "papercut text from stdin is not valid UTF-8",
+            "Pipe UTF-8 text to `papercuts add -`.",
+        ),
+    }
+}
+
+priv fn read_text(text: Option<str>) -> str needs { std.os.Libc, std.sys.Stdio } fails { AppError } {
+    let use_stdin = match text {
+        .Some(t) => t == "-",
+        .None => !stdin_is_terminal(),
+    }
+    let out: str = if use_stdin {
+        read_stdin_text()?
+    } else {
+        match text {
+            .Some(t) => t.clone(),
+            .None => fail invalid_argument(
+                "add requires TEXT when stdin is a terminal",
+                "Run `papercuts add \"what went wrong\"` or pipe text to `papercuts add -`.",
+            ),
+        }
+    }
+    let end = out.len()
+    while end > 0 && (out.byte(end - 1) == '\n' || out.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    out[0..end].clone()
+}
+
+pub fn run_add(args: AddArgs, file: Option<str>, now: i64) -> Reply needs { Io, std.sys.FsSys } fails { AppError } {
+    let resolved = discover(file)?
+    let evidence = build_evidence(args)?
+    let text = read_text(args.text)?
+    if is_blank(text) {
+        fail invalid_input(
+            "papercut text cannot be empty or whitespace-only",
+            "Pass non-empty TEXT or pipe it on stdin.",
+        )
+    }
+    if text.len() > TEXT_LIMIT {
+        fail invalid_input(
+            "papercut text is ${text.len()} bytes; the maximum is 10000",
+            "Shorten the papercut text to at most 10000 UTF-8 bytes.",
+        )
+    }
+    if args.agent is .Some(a) && is_blank(a) {
+        fail invalid_input(
+            "agent name cannot be empty or whitespace-only",
+            "Pass a non-empty --agent NAME or omit the flag.",
+        )
+    }
+    let (agent, source) = resolve_agent(args.agent)
+    if is_blank(agent) {
+        fail invalid_input(
+            "agent name cannot be whitespace-only",
+            "Pass a non-empty --agent NAME or set PAPERCUTS_AGENT.",
+        )
+    }
+    let tags: Vec<str> = args.tags.clone()
+    tags.sort()
+    let ts = format_ts(now)
+    let record = CutRecord {
+        id: compute_id(ts, agent, text, args.severity, tags),
+        ts: ts,
+        agent: agent,
+        text: text,
+        tags: tags,
+        severity: args.severity,
+        cwd: current_dir()?,
+        repo: resolved.repo.clone(),
+        evidence: evidence,
+    }
+    let trimmed = record.text.trim()
+    let warnings: Vec<str> = []
+    if trimmed.starts_with("RESOLUTION") || trimmed.starts_with("RESOLVED") {
+        warnings.push("resolution_text: this looks like a resolution; use `papercuts resolve <id>` for an existing cut")
+    }
+    let supplied_evidence = record.evidence.is_some()
+    let changed = false
+    let shown: J = cut_json(record)
+    if !args.dry_run {
+        let fd = open_exclusive(resolved.path, true)?
+        defer std.os.close_quiet(move fd)
+        let bytes = read_log(fd, resolved.path)?
+        let found = for item in fold_bytes(bytes.view_of()).items {
+            if item.cut.id == record.id {
+                shown = cut_json(item.cut)
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            let line = render(cut_json(record), false)
+            line.push("\n")
+            append_records(mut fd, resolved.path, bytes.view_of(), line)?
+            changed = true
+        }
+    }
+    if args.dry_run {
+        warnings.push("dry run; no record appended")
+    } else if !changed {
+        warnings.push(
+            if supplied_evidence {
+                "duplicate_cut: existing record returned; later evidence was not stored"
+            } else {
+                "duplicate papercut; existing record returned"
+            },
+        )
+    }
+    Reply {
+        data: .Obj([m("changed", .Flag(changed)), m("record", move shown)]),
+        meta: Meta { file: .Some(resolved.path.clone()), agent_source: .Some(source), warnings: warnings },
+    }
+}

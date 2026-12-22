@@ -1,0 +1,172 @@
+namespace papercuts
+
+/// An output JSON value. Objects keep the order their members were written in.
+pub enum J {
+    Null
+    Flag(bool)
+    Num(str)
+    Text(str)
+    Arr(Vec<J>)
+    Obj(Vec<Member>)
+}
+
+pub struct Member {
+    key: str
+    value: J
+}
+
+pub fn m(key: str, move value: J) -> Member {
+    Member { key: key.clone(), value: value }
+}
+
+pub fn js(s: str) -> J {
+    .Text(s.clone())
+}
+
+pub fn jn(n: u64) -> J {
+    let s: str = ""
+    s.push_u64(n)
+    .Num(s)
+}
+
+pub fn ji(n: i64) -> J {
+    let s: str = ""
+    s.push_i64(n)
+    .Num(s)
+}
+
+/// A string, or `null` when absent.
+pub fn jopt(s: Option<str>) -> J {
+    match s {
+        .Some(v) => js(v),
+        .None => .Null,
+    }
+}
+
+pub fn strings(items: Vec<str>) -> J {
+    let out: Vec<J> = []
+    for item in items {
+        out.push(js(item))
+    }
+    .Arr(out)
+}
+
+pub fn empty_obj() -> J {
+    .Obj([])
+}
+
+priv fn newline(mut out: std.bytes.Bytes, pretty: bool, depth: u64) {
+    if pretty {
+        out.push_byte('\n')
+        for _ in 0..depth {
+            out.push_str("  ")
+        }
+    }
+}
+
+priv fn put(v: J, pretty: bool, depth: u64, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Flag(b) => out.push_str(if b { "true" } else { "false" }),
+        .Num(n) => out.push_str(n),
+        .Text(s) => std.json.push_str(mut out, s),
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                newline(mut out, pretty, depth + 1)
+                put(items[i], pretty, depth + 1, mut out)
+            }
+            if !items.is_empty() {
+                newline(mut out, pretty, depth)
+            }
+            out.push_byte(']')
+        }
+        .Obj(members) => {
+            out.push_byte('{')
+            for i in 0..members.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                newline(mut out, pretty, depth + 1)
+                std.json.push_str(mut out, members[i].key)
+                out.push_byte(':')
+                if pretty {
+                    out.push_byte(' ')
+                }
+                put(members[i].value, pretty, depth + 1, mut out)
+            }
+            if !members.is_empty() {
+                newline(mut out, pretty, depth)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn render(v: J, pretty: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    put(v, pretty, 0, mut out)
+    out.to_str() ?? ""
+}
+
+/// A deep copy with every object's members sorted by key, which is how the MCP surface and
+/// the schema contract order them.
+pub fn sorted(v: J) -> J {
+    match v {
+        .Null => .Null,
+        .Flag(b) => .Flag(b),
+        .Num(n) => .Num(n.clone()),
+        .Text(s) => .Text(s.clone()),
+        .Arr(items) => {
+            let out: Vec<J> = []
+            for item in items {
+                out.push(sorted(item))
+            }
+            .Arr(out)
+        }
+        .Obj(members) => {
+            let out: Vec<Member> = []
+            for member in members {
+                out.push(Member { key: member.key.clone(), value: sorted(member.value) })
+            }
+            out.sort_by { a, b => a.key.cmp(b.key) }
+            .Obj(out)
+        }
+    }
+}
+
+/// A parsed input value as an output value.
+pub fn from_value(v: std.json.Value) -> J {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Flag(value),
+        .Number { .. } => .Num(v.encode()),
+        .Str { value } => .Text(value.clone()),
+        .List { .. } => {
+            let out: Vec<J> = []
+            for i in 0..v.len() {
+                if v.at_view(i) is .Some(item) {
+                    out.push(from_value(item))
+                }
+            }
+            .Arr(out)
+        }
+        .Object { keys, values } => {
+            let out: Vec<Member> = []
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                // Last duplicate wins, as in a map.
+                let key: str = std.buf.get(keys, i).clone()
+                if seen.insert(key.clone()) {
+                    if v.get_view(key) is .Some(item) {
+                        out.push(Member { key: key, value: from_value(item) })
+                    }
+                }
+            }
+            .Obj(out)
+        }
+    }
+}

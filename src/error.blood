@@ -1,0 +1,174 @@
+namespace papercuts
+
+/// Every public failure: a stable code, its exit status and what to do about it.
+pub struct AppError {
+    code: str
+    message: str
+    details: J
+    retryable: bool
+    suggested_fix: str
+    exit_code: u8
+}
+
+/// Single source of truth for every public error code, its exit code, and the description
+/// published in `papercuts schema`.
+pub struct ErrorContract {
+    code: str
+    exit_code: u8
+    description: str
+}
+
+pub fn error_contract() -> Vec<ErrorContract> {
+    [
+        ErrorContract { code: "invalid_argument", exit_code: 2, description: "invalid arguments" },
+        ErrorContract { code: "invalid_input", exit_code: 65, description: "invalid input data" },
+        ErrorContract { code: "not_found", exit_code: 66, description: "missing explicit file or unknown ID" },
+        ErrorContract { code: "ambiguous_id", exit_code: 65, description: "invalid input data including ambiguous ID" },
+        ErrorContract { code: "io_error", exit_code: 74, description: "I/O error" },
+        ErrorContract { code: "permission_denied", exit_code: 77, description: "permission denied" },
+        ErrorContract { code: "lock_timeout", exit_code: 75, description: "lock timeout; retryable" },
+        ErrorContract { code: "config_error", exit_code: 78, description: "configuration error" },
+        ErrorContract { code: "internal", exit_code: 70, description: "internal error" },
+    ]
+}
+
+pub fn exit_code_for(code: str) -> u8 {
+    for entry in error_contract() {
+        if entry.code == code {
+            return entry.exit_code
+        }
+    }
+    70
+}
+
+pub fn app_error(code: str, message: str, fix: str) -> AppError {
+    AppError {
+        code: code.clone(),
+        message: message.clone(),
+        details: empty_obj(),
+        retryable: false,
+        suggested_fix: fix.clone(),
+        exit_code: exit_code_for(code),
+    }
+}
+
+pub fn invalid_argument(message: str, fix: str) -> AppError {
+    app_error("invalid_argument", message, fix)
+}
+
+pub fn invalid_input(message: str, fix: str) -> AppError {
+    app_error("invalid_input", message, fix)
+}
+
+pub fn not_found(message: str, fix: str) -> AppError {
+    app_error("not_found", message, fix)
+}
+
+pub fn config_error(message: str, fix: str) -> AppError {
+    app_error("config_error", message, fix)
+}
+
+pub fn internal_error(message: str) -> AppError {
+    app_error(
+        "internal",
+        message,
+        "Run `papercuts doctor`; if the problem persists, report the command and papercuts version.",
+    )
+}
+
+pub fn ambiguous_id(prefix: str, candidates: Vec<str>) -> AppError {
+    let error = app_error(
+        "ambiguous_id",
+        "ID prefix '$prefix' matches multiple papercuts",
+        "Use one of the full IDs listed in error.details.candidates.",
+    )
+    error.details = .Obj([m("candidates", strings(candidates))])
+    error
+}
+
+pub fn lock_timeout(path: str) -> AppError {
+    let error = app_error(
+        "lock_timeout",
+        "timed out waiting for the papercuts file lock: $path",
+        "Retry the same command after the other papercuts process finishes.",
+    )
+    error.retryable = true
+    error
+}
+
+pub fn errno_text(code: i32) -> str {
+    let e = std.os.Errno { code: code }
+    "${e.message()} (os error $code)"
+}
+
+priv fn is_denied(code: i32) -> bool {
+    code == std.os.EACCES || code == std.os.EPERM
+}
+
+pub fn from_errno(code: i32, path: str) -> AppError {
+    let text = errno_text(code)
+    if is_denied(code) {
+        app_error(
+            "permission_denied",
+            "permission denied for $path: $text",
+            "Choose a writable path with --file or correct the file permissions.",
+        )
+    } else {
+        app_error(
+            "io_error",
+            "I/O error for $path: $text",
+            "Check that the path exists and its filesystem is available, then retry.",
+        )
+    }
+}
+
+/// Mapping for opening an existing log file: the only place a missing file is `not_found`.
+pub fn from_log_open(code: i32, path: str) -> AppError {
+    if code == std.os.ENOENT {
+        not_found(
+            "papercuts file not found: $path",
+            "Run `papercuts add` to create the file or pass an existing --file PATH.",
+        )
+    } else {
+        from_errno(code, path)
+    }
+}
+
+pub fn from_evidence_file(code: i32, path: str) -> AppError {
+    let text = errno_text(code)
+    if code == std.os.ENOENT {
+        not_found(
+            "stderr evidence file not found: $path",
+            "Pass an existing regular UTF-8 file to --stderr-file PATH.",
+        )
+    } else if is_denied(code) {
+        app_error(
+            "permission_denied",
+            "permission denied reading stderr evidence file $path: $text",
+            "Grant read permission to the stderr evidence file or pass a readable --stderr-file PATH.",
+        )
+    } else {
+        app_error(
+            "io_error",
+            "I/O error reading stderr evidence file $path: $text",
+            "Check that --stderr-file PATH is a readable regular file, then retry.",
+        )
+    }
+}
+
+/// The `std.sys` failure kinds mapped back to the `errno` they came from.
+pub fn io_code(e: std.sys.IoError) -> i32 {
+    match e.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .Other { code } => code,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        _ => std.os.EIO,
+    }
+}

@@ -1,0 +1,579 @@
+namespace papercuts
+
+// Best-effort removal of credentials from evidence text. All offsets are UTF-8 byte offsets.
+
+@derive(Copy, Eq)
+priv enum KeyKind {
+    Authorization
+    Bearer
+    Key
+}
+
+@derive(Copy)
+pub struct Span {
+    from: u64
+    to: u64
+}
+
+@derive(Copy)
+priv struct SensitiveKey {
+    end: u64
+    kind: KeyKind
+    option: bool
+    named_path: bool
+}
+
+@derive(Copy)
+priv struct Ch {
+    c: std.text.Char
+    len: u64
+}
+
+priv fn char_at(s: str, i: u64) -> Ch {
+    let d = std.text.decode_char(s, i)
+    Ch { c: d.c, len: d.len }
+}
+
+priv fn char_before(s: str, i: u64) -> Ch {
+    char_at(s, s.floor_char_boundary(i - 1))
+}
+
+priv fn code(ch: Ch) -> u32 {
+    ch.c
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_upper(b)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if is_ascii_upper(b) { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_word(ch: Ch) -> bool {
+    std.text.is_alphanumeric(ch.c) || code(ch) == '_' || code(ch) == '-'
+}
+
+priv fn is_layout(ch: Ch) -> bool {
+    std.text.is_whitespace(ch.c) || code(ch) == 8203
+}
+
+priv fn word_len(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let ch = char_at(s, i)
+        if !is_word(ch) {
+            break
+        }
+        i += ch.len
+    }
+    i - from
+}
+
+priv fn key_segments(raw: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    let start: u64 = 0
+    let previous: u8 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '_' || b == '-' {
+            if start < i {
+                segments.push(raw[start..i].clone())
+            }
+            start = i + 1
+            previous = 0
+        } else if (b & 192) != 128 {
+            let next_lower = i + 1 < raw.len() && is_ascii_lower(raw.byte(i + 1))
+            if (is_ascii_lower(previous) && is_ascii_upper(b)) || (is_ascii_upper(previous) && is_ascii_upper(b) && next_lower) {
+                segments.push(raw[start..i].clone())
+                start = i
+            }
+            previous = b
+        }
+    }
+    if start < raw.len() {
+        segments.push(raw[start..raw.len()].clone())
+    }
+    segments
+}
+
+priv fn is_sensitive_segment(segment: str) -> bool {
+    let s = ascii_lower(segment)
+    s == "password" || s == "passwd" || s == "secret" || s == "token" || s == "key"
+}
+
+priv fn has_prefixed_secret(normalized: str) -> bool {
+    for prefix in ["access", "api", "auth", "client", "consumer", "db", "private", "refresh", "session", "ssh"] {
+        if normalized.starts_with(prefix) && is_sensitive_segment(normalized[prefix.len()..normalized.len()].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sensitive_key(input: str, start: u64) -> Option<SensitiveKey> {
+    if start > 0 && is_word(char_before(input, start)) {
+        return .None
+    }
+    let raw_from: u64 = start
+    let raw_to: u64 = start
+    let end: u64 = start
+    let option = false
+    if start + 1 < input.len() && input.byte(start) == '-' && input.byte(start + 1) == '-' {
+        raw_from = start + 2
+        raw_to = raw_from + word_len(input, raw_from)
+        end = raw_to
+        option = true
+    } else if input.byte(start) == '"' {
+        raw_from = start + 1
+        let close = raw_from
+        while close < input.len() && input.byte(close) != '"' {
+            close += 1
+        }
+        if close >= input.len() {
+            return .None
+        }
+        raw_to = close
+        end = close + 1
+    } else {
+        raw_to = start + word_len(input, start)
+        end = raw_to
+    }
+    if raw_to == raw_from {
+        return .None
+    }
+    let raw: str = input[raw_from..raw_to].clone()
+    let normalized = ascii_lower(raw)
+    let segments = key_segments(raw)
+    let any_sensitive = false
+    let any_authorization = false
+    for segment in segments {
+        if is_sensitive_segment(segment) {
+            any_sensitive = true
+        }
+        if ascii_lower(segment) == "authorization" {
+            any_authorization = true
+        }
+    }
+    let named_path = false
+    if segments.len() > 0 && any_sensitive {
+        let last = ascii_lower(segments[segments.len() - 1])
+        named_path = last == "file" || last == "path"
+    }
+    let delimited = raw.contains("_") || raw.contains("-")
+    let kind: KeyKind = if normalized == "authorization" {
+        .Authorization
+    } else if normalized == "bearer" {
+        .Bearer
+    } else if normalized == "apikey" || is_sensitive_segment(normalized) {
+        .Key
+    } else if has_prefixed_secret(normalized) {
+        .Key
+    } else if delimited && any_authorization {
+        .Authorization
+    } else if segments.len() > 1 && any_sensitive {
+        .Key
+    } else {
+        return .None
+    }
+    .Some(SensitiveKey { end: end, kind: kind, option: option, named_path: named_path })
+}
+
+priv fn assignment_separator(input: str, i: u64) -> Option<u64> {
+    if i >= input.len() {
+        return .None
+    }
+    let ch = char_at(input, i)
+    let c = code(ch)
+    if c == '=' || c == ':' || c == 65309 || c == 65306 {
+        .Some(ch.len)
+    } else {
+        .None
+    }
+}
+
+priv fn skip_layout(input: str, from: u64) -> u64 {
+    let i = from
+    while i < input.len() {
+        let ch = char_at(input, i)
+        if !is_layout(ch) {
+            break
+        }
+        i += ch.len
+    }
+    i
+}
+
+priv fn is_escaped_quote(input: str, quote: u64) -> bool {
+    let slashes: u64 = 0
+    while slashes < quote && input.byte(quote - 1 - slashes) == '\\' {
+        slashes += 1
+    }
+    slashes % 2 == 1
+}
+
+priv fn is_value_end(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == ',' || b == ';' || b == ')' || b == ']' || b == '}' || b == '&' || b == '#' || b == '"' || b == '\''
+}
+
+priv fn value_span(input: str, start: u64) -> Option<Span> {
+    if start >= input.len() {
+        return .None
+    }
+    let first = input.byte(start)
+    if first == '\'' || first == '"' {
+        let from = start + 1
+        let to = from
+        while to < input.len() && !(input.byte(to) == first && !is_escaped_quote(input, to)) {
+            to += 1
+        }
+        return if from < to { .Some(Span { from: from, to: to }) } else { .None }
+    }
+    let to = start
+    while to < input.len() && !is_value_end(input.byte(to)) {
+        to += 1
+    }
+    if start < to { .Some(Span { from: start, to: to }) } else { .None }
+}
+
+priv fn authorization_value_span(input: str, start: u64) -> Option<Span> {
+    if start >= input.len() {
+        return .None
+    }
+    let first = input.byte(start)
+    if first == '\'' || first == '"' {
+        return value_span(input, start)
+    }
+    let scheme_end = start
+    while scheme_end < input.len() {
+        let ch = char_at(input, scheme_end)
+        if is_layout(ch) {
+            break
+        }
+        scheme_end += ch.len
+    }
+    let credential = skip_layout(input, scheme_end)
+    if credential == scheme_end {
+        return value_span(input, start)
+    }
+    if credential >= input.len() {
+        return .None
+    }
+    let quote = input.byte(credential)
+    let span: Span = match value_span(input, credential) {
+        .Some(s) => Span { from: s.from, to: s.to },
+        .None => return .None,
+    }
+    let end = span.to
+    if (quote == '\'' || quote == '"') && end < input.len() && input.byte(end) == quote {
+        end += 1
+    }
+    .Some(Span { from: start, to: end })
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '/' || b == '+' || b == '=' || b == '\\' || b == ':'
+}
+
+@derive(Copy)
+priv struct Shape {
+    unique: u64
+    categories: u64
+    has_digit: bool
+}
+
+priv fn shape(value: str, from: u64, to: u64) -> Shape {
+    let seen: Set<u8> = Set.new()
+    let lower = false
+    let upper = false
+    let digit = false
+    let other = false
+    for i in from..to {
+        let b = value.byte(i)
+        let _ = seen.insert(b)
+        if is_ascii_lower(b) {
+            lower = true
+        } else if is_ascii_upper(b) {
+            upper = true
+        } else if is_ascii_digit(b) {
+            digit = true
+        } else {
+            other = true
+        }
+    }
+    let categories: u64 = 0
+    for present in [lower, upper, digit, other] {
+        if present {
+            categories += 1
+        }
+    }
+    Shape { unique: seen.len(), categories: categories, has_digit: digit }
+}
+
+priv fn plausible_extension(component: str) -> bool {
+    let i = component.len()
+    while i > 0 {
+        i -= 1
+        if component.byte(i) == '.' {
+            let n = component.len() - i - 1
+            if n < 2 || n > 8 {
+                return false
+            }
+            for j in (i + 1)..component.len() {
+                if !is_ascii_alnum(component.byte(j)) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn looks_like_relative_path(value: str) -> bool {
+    let components: Vec<str> = []
+    for part in value.split("/") {
+        if !part.is_empty() {
+            components.push(part.clone())
+        }
+    }
+    if components.len() < 2 {
+        return false
+    }
+    for component in components {
+        for known in ["app", "apps", "assets", "cache", "config", "configs", "docs", "lib", "scripts", "src", "test", "tests"] {
+            if component == known {
+                return true
+            }
+        }
+    }
+    plausible_extension(components[components.len() - 1])
+}
+
+priv fn is_host_label(label: str) -> bool {
+    if label.is_empty() {
+        return false
+    }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !is_ascii_alnum(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn looks_like_schemeless_url(value: str) -> bool {
+    let slash = 0
+    while slash < value.len() && value.byte(slash) != '/' {
+        slash += 1
+    }
+    if slash >= value.len() {
+        return false
+    }
+    let labels = value[0..slash].clone().split(".")
+    if labels.len() < 2 {
+        return false
+    }
+    for label in labels {
+        if !is_host_label(label) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn looks_like_path_or_url(value: str) -> bool {
+    let lower = ascii_lower(value)
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://") {
+        return true
+    }
+    if value.starts_with("/") || value.starts_with("./") || value.starts_with("../") || value.starts_with("\\\\") {
+        return true
+    }
+    if value.len() >= 3 && is_ascii_alpha(value.byte(0)) && value.byte(1) == ':' && (value.byte(2) == '/' || value.byte(2) == '\\') {
+        return true
+    }
+    looks_like_relative_path(value) || looks_like_schemeless_url(value)
+}
+
+/// Where the secret part of a `name=value` token starts.
+priv fn assigned_value_start(input: str, from: u64, to: u64) -> u64 {
+    let eq = from
+    while eq < to && input.byte(eq) != '=' {
+        eq += 1
+    }
+    if eq >= to || eq == from {
+        return from
+    }
+    for i in from..eq {
+        let b = input.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && b != '-' {
+            return from
+        }
+    }
+    for i in (eq + 1)..to {
+        if input.byte(i) != '=' {
+            return eq + 1
+        }
+    }
+    from
+}
+
+priv fn high_entropy_spans(input: str, mut spans: Vec<Span>) {
+    let i: u64 = 0
+    while i < input.len() {
+        if !is_token_byte(input.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < input.len() && is_token_byte(input.byte(i)) {
+            i += 1
+        }
+        let from = assigned_value_start(input, start, i)
+        let len = i - from
+        if len < 24 {
+            continue
+        }
+        let core = i
+        while core > from && input.byte(core - 1) == '=' {
+            core -= 1
+        }
+        let full = shape(input, from, i)
+        let bare = shape(input, from, core)
+        let mixed = full.unique >= 12 && (full.categories >= 3 || (full.categories >= 2 && full.has_digit))
+        let plain = len >= 32 && bare.unique >= 20 && bare.categories == 1
+        if (mixed || plain) && !looks_like_path_or_url(input[from..i].clone()) {
+            spans.push(Span { from: from, to: i })
+        }
+    }
+}
+
+priv fn url_userinfo_spans(input: str, mut spans: Vec<Span>) {
+    let lower = ascii_lower(input)
+    let search: u64 = 0
+    while search < lower.len() {
+        let start: u64 = try {
+            lower.find_from("http", search)?
+        } catch {
+            std.NotFound => break,
+        }
+        let rest: view str = lower[start..lower.len()]
+        let scheme: u64 = if rest.starts_with("https://") {
+            8
+        } else if rest.starts_with("http://") {
+            7
+        } else {
+            search = start + 4
+            continue
+        }
+        let authority = start + scheme
+        let end = authority
+        while end < input.len() {
+            let b = input.byte(end)
+            if b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                break
+            }
+            end += 1
+        }
+        let at = end
+        while at > authority {
+            at -= 1
+            if input.byte(at) == '@' {
+                spans.push(Span { from: authority, to: at })
+                break
+            }
+        }
+        search = end
+    }
+}
+
+priv fn keyed_spans(input: str, mut spans: Vec<Span>) {
+    let i: u64 = 0
+    while i < input.len() {
+        let start = i
+        i += char_at(input, i).len
+        let key: SensitiveKey = match sensitive_key(input, start) {
+            .Some(k) => SensitiveKey { end: k.end, kind: k.kind, option: k.option, named_path: k.named_path },
+            .None => continue,
+        }
+        let value = skip_layout(input, key.end)
+        if assignment_separator(input, value) is .Some(n) {
+            value = skip_layout(input, value + n)
+        } else if !key.option && key.kind != .Bearer {
+            continue
+        }
+        value = skip_layout(input, value)
+        let span = if key.kind == .Authorization {
+            authorization_value_span(input, value)
+        } else {
+            value_span(input, value)
+        }
+        if span is .Some(s) {
+            if !(key.named_path && key.option && looks_like_path_or_url(input[s.from..s.to].clone())) {
+                spans.push(Span { from: s.from, to: s.to })
+            }
+        }
+    }
+}
+
+pub fn redact_evidence(input: str) -> str {
+    let spans: Vec<Span> = []
+    keyed_spans(input, mut spans)
+    high_entropy_spans(input, mut spans)
+    url_userinfo_spans(input, mut spans)
+    spans.sort_by { a, b => match a.from.cmp(b.from) {
+        .Equal => a.to.cmp(b.to),
+        other => other,
+    } }
+    let merged: Vec<Span> = []
+    for span in spans {
+        if merged.len() > 0 && span.from <= merged[merged.len() - 1].to {
+            let last = merged.len() - 1
+            if span.to > merged[last].to {
+                merged[last].to = span.to
+            }
+        } else {
+            merged.push(Span { from: span.from, to: span.to })
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    for span in merged {
+        out.push_str(input[cursor..span.from])
+        out.push_str("<redacted>")
+        cursor = span.to
+    }
+    out.push_str(input[cursor..input.len()])
+    out.to_str() ?? ""
+}
+
+pub fn truncate_utf8(value: str, max: u64) -> str {
+    if value.len() <= max {
+        value.clone()
+    } else {
+        value[0..value.floor_char_boundary(max)].clone()
+    }
+}

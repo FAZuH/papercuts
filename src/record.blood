@@ -1,0 +1,187 @@
+namespace papercuts
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Minor
+    Major
+    Blocker
+}
+
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Minor => "minor",
+        .Major => "major",
+        .Blocker => "blocker",
+    }
+}
+
+pub fn Severity.rank(s: Severity) -> u8 {
+    match s {
+        .Minor => 0,
+        .Major => 1,
+        .Blocker => 2,
+    }
+}
+
+pub fn parse_severity(value: str) -> Option<Severity> {
+    if value == "minor" {
+        .Some(.Minor)
+    } else if value == "major" {
+        .Some(.Major)
+    } else if value == "blocker" {
+        .Some(.Blocker)
+    } else {
+        .None
+    }
+}
+
+pub struct Evidence {
+    cmd: Option<str>
+    exit: Option<i32>
+    stderr: Option<str>
+    note: Option<str>
+}
+
+pub struct CutRecord {
+    id: str
+    ts: str
+    agent: str
+    text: str
+    tags: Vec<str>
+    severity: Severity
+    cwd: str
+    repo: Option<str>
+    evidence: Option<Evidence>
+}
+
+pub struct ResolveRecord {
+    id: str
+    ts: str
+    agent: str
+    note: Option<str>
+}
+
+pub struct Resolution {
+    ts: str
+    agent: str
+    note: Option<str>
+}
+
+/// A cut with its resolution; it is resolved exactly when it has one.
+pub struct ListItem {
+    cut: CutRecord
+    resolution: Option<Resolution>
+}
+
+pub fn ListItem.is_resolved(item: ListItem) -> bool {
+    item.resolution.is_some()
+}
+
+priv fn evidence_json(e: Evidence) -> J {
+    let out: Vec<Member> = []
+    if e.cmd is .Some(v) {
+        out.push(m("cmd", js(v)))
+    }
+    if e.exit is .Some(v) {
+        out.push(m("exit", ji(v.to_i64())))
+    }
+    if e.stderr is .Some(v) {
+        out.push(m("stderr", js(v)))
+    }
+    if e.note is .Some(v) {
+        out.push(m("note", js(v)))
+    }
+    .Obj(out)
+}
+
+priv fn cut_members(cut: CutRecord) -> Vec<Member> {
+    let out: Vec<Member> = [
+        m("kind", js("cut")),
+        m("id", js(cut.id)),
+        m("ts", js(cut.ts)),
+        m("agent", js(cut.agent)),
+        m("text", js(cut.text)),
+        m("tags", strings(cut.tags)),
+        m("severity", js(cut.severity.as_str())),
+        m("cwd", js(cut.cwd)),
+        m("repo", jopt(cut.repo)),
+    ]
+    if cut.evidence is .Some(e) {
+        out.push(m("evidence", evidence_json(e)))
+    }
+    out
+}
+
+pub fn cut_json(cut: CutRecord) -> J {
+    .Obj(cut_members(cut))
+}
+
+pub fn item_json(item: ListItem) -> J {
+    let out = cut_members(item.cut)
+    out.push(m("status", js(if item.resolution.is_some() { "resolved" } else { "open" })))
+    if item.resolution is .Some(r) {
+        out.push(m("resolution", .Obj([m("ts", js(r.ts)), m("agent", js(r.agent)), m("note", jopt(r.note))])))
+    }
+    .Obj(out)
+}
+
+pub fn resolve_json(r: ResolveRecord) -> J {
+    .Obj([
+        m("kind", js("resolve")),
+        m("id", js(r.id)),
+        m("ts", js(r.ts)),
+        m("agent", js(r.agent)),
+        m("note", jopt(r.note)),
+    ])
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, field: str) {
+    out.push_u32_le(field.len().to_u32())
+    out.push_str(field)
+}
+
+pub fn compute_id(ts: str, agent: str, text: str, severity: Severity, tags: Vec<str>) -> str {
+    let sorted_tags: Vec<str> = tags.clone()
+    sorted_tags.sort()
+    let joined = std.text.join(sorted_tags, ",")
+    let buf = std.bytes.Bytes.new()
+    push_field(mut buf, ts)
+    push_field(mut buf, agent)
+    push_field(mut buf, text)
+    push_field(mut buf, severity.as_str())
+    push_field(mut buf, joined)
+    let digest = std.crypto.sha256(buf.view_of())
+    let hex = "0123456789abcdef"
+    let id = std.bytes.Bytes.new()
+    id.push_str("pc_")
+    for i in 0..6 {
+        id.push_byte(hex.byte((digest[i] >> 4).to_u64()))
+        id.push_byte(hex.byte((digest[i] & 15).to_u64()))
+    }
+    id.to_str() ?? ""
+}
+
+/// The agent name and where it came from.
+pub fn resolve_agent(flag: Option<str>) -> (str, str) needs { std.sys.Env } {
+    if flag is .Some(agent) && !agent.is_empty() {
+        return (agent.clone(), "flag")
+    }
+    if std.sys.Env.var("PAPERCUTS_AGENT") is .Some(agent) && !agent.is_empty() {
+        return (agent.clone(), "env")
+    }
+    if std.sys.Env.var("CLAUDECODE").is_some() {
+        return ("claude-code", "detected")
+    }
+    let vars = std.sys.Env.vars()
+    for pair in vars {
+        if pair.0.starts_with("CODEX_") {
+            return ("codex", "detected")
+        }
+    }
+    for pair in vars {
+        if pair.0.starts_with("CURSOR_") {
+            return ("cursor", "detected")
+        }
+    }
+    ("unknown", "default")
+}

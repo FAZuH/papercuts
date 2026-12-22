@@ -2,3 +2,5 @@
 /_scratch
 .papercuts.jsonl
 tear-failures/
+/papercuts
+.blood/

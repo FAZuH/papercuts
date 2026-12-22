@@ -1,0 +1,613 @@
+namespace papercuts
+
+// The stateless `POST /mcp` transport: one thread, readiness-polled, HTTP/1.1 keep-alive.
+
+const MAX_BODY_BYTES: u64 = 1_048_576
+const MAX_HEAD_BYTES: u64 = 65_536
+const MAX_CHUNK_LINE: u64 = 4_096
+const RECV_BYTES: u64 = 65_536
+const DEFAULT_PORT: u16 = 8787
+const LISTENER_TOKEN: u64 = 18_446_744_073_709_551_615
+
+priv struct Request {
+    method: str
+    url: str
+    close: bool
+    chunked: bool
+    length: u64
+    expect_continue: bool
+    authorization: Option<str>
+    content_type: Option<str>
+}
+
+@derive(Copy)
+priv enum Phase {
+    Head
+    Fixed(u64)
+    ChunkSize
+    ChunkData(u64)
+    ChunkEnd
+    Trailers
+}
+
+/// What the bytes received so far amount to.
+@derive(Copy)
+priv enum Progress {
+    NeedMore
+    /// The head just arrived and announced a body.
+    Continue
+    Ready
+    Refused(u16)
+}
+
+/// One client. The descriptor is held as its number so connections can live in a list.
+priv struct Conn {
+    raw: i32
+    rx: std.bytes.Bytes
+    phase: Phase
+    request: Option<Request>
+    body: std.bytes.Bytes
+}
+
+priv fn new_conn(raw: i32) -> Conn {
+    Conn { raw: raw, rx: std.bytes.Bytes.new(), phase: .Head, request: .None, body: std.bytes.Bytes.new() }
+}
+
+priv fn find_crlf(data: std.bytes.Bytes, from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < data.len() {
+        if data.byte(i) == '\r' && data.byte(i + 1) == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn lower(s: str) -> str {
+    ascii_lower(s)
+}
+
+priv fn parse_head(head: str) -> Option<Request> {
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let start = lines[0].split(" ")
+    if start.len() != 3 || !start[2].starts_with("HTTP/1.") {
+        return .None
+    }
+    let request = Request {
+        method: start[0].clone(),
+        url: start[1].clone(),
+        close: start[2] == "HTTP/1.0",
+        chunked: false,
+        length: 0,
+        expect_continue: false,
+        authorization: .None,
+        content_type: .None,
+    }
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon: u64 = 0
+        while colon < line.len() && line.byte(colon) != ':' {
+            colon += 1
+        }
+        if colon == line.len() {
+            continue
+        }
+        let name = lower(line[0..colon].clone())
+        let value: str = line[colon + 1..line.len()].clone().trim()
+        if name == "content-length" {
+            try {
+                request.length = std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } => return Option<Request>.None,
+                std.Overflow => return Option<Request>.None,
+            }
+        } else if name == "transfer-encoding" {
+            request.chunked = lower(value).contains("chunked")
+        } else if name == "connection" {
+            let token = lower(value)
+            if token == "close" {
+                request.close = true
+            } else if token == "keep-alive" {
+                request.close = false
+            }
+        } else if name == "expect" {
+            request.expect_continue = lower(value) == "100-continue"
+        } else if name == "authorization" && request.authorization.is_none() {
+            request.authorization = .Some(value)
+        } else if name == "content-type" && request.content_type.is_none() {
+            request.content_type = .Some(value)
+        }
+    }
+    .Some(request)
+}
+
+/// Keeps at most one byte more than the limit, which is enough to know it was exceeded.
+priv fn keep_body(mut body: std.bytes.Bytes, data: [u8]) {
+    let limit = MAX_BODY_BYTES + 1
+    if body.len() < limit {
+        let room = limit - body.len()
+        let take: u64 = if data.len() < room { data.len() } else { room }
+        body.push_bytes(data[0..take])
+    }
+}
+
+priv fn hex_size(line: str) -> Option<u64> {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else if b == ';' || b == ' ' {
+            break
+        } else {
+            return .None
+        }
+        digits += 1
+        if digits > 15 {
+            return .None
+        }
+        size = size * 16 + digit
+    }
+    if digits == 0 { .None } else { .Some(size) }
+}
+
+priv fn drop_front(mut data: std.bytes.Bytes, count: u64) {
+    if count == 0 {
+        return
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(data.view_range(count, data.len()))
+    data = rest
+}
+
+/// Consumes as much of the current request as has arrived.
+priv fn advance(mut conn: Conn) -> Progress {
+    let at: u64 = 0
+    let progress: Progress = loop {
+        match conn.phase {
+            .Head => {
+                let end: Option<u64> = loop (from: u64 = 0) {
+                    match find_crlf(conn.rx, from) {
+                        .Some(i) => {
+                            if i + 3 < conn.rx.len() && conn.rx.byte(i + 2) == '\r' && conn.rx.byte(i + 3) == '\n' {
+                                break Option<u64>.Some(i)
+                            }
+                            continue(i + 2)
+                        }
+                        .None => break Option<u64>.None,
+                    }
+                }
+                let stop: u64 = match end {
+                    .Some(i) => i,
+                    .None => break if conn.rx.len() > MAX_HEAD_BYTES { Progress.Refused(431) } else { Progress.NeedMore },
+                }
+                let text = std.text.from_utf8_lossy(conn.rx.view_range(0, stop))
+                let request: Request = match parse_head(text) {
+                    .Some(r) => r,
+                    .None => break Progress.Refused(400),
+                }
+                at = stop + 4
+                conn.phase = if request.chunked { Phase.ChunkSize } else { Phase.Fixed(request.length) }
+                let wants = request.expect_continue && (request.chunked || request.length > 0)
+                conn.request = .Some(move request)
+                if wants {
+                    break Progress.Continue
+                }
+            }
+            .Fixed(left) => {
+                let have = conn.rx.len() - at
+                let take: u64 = if have < left { have } else { left }
+                keep_body(mut conn.body, conn.rx.view_range(at, at + take))
+                at += take
+                if take == left {
+                    break Progress.Ready
+                }
+                conn.phase = .Fixed(left - take)
+                break Progress.NeedMore
+            }
+            .ChunkSize => {
+                let stop: u64 = match find_crlf(conn.rx, at) {
+                    .Some(i) => i,
+                    .None => break if conn.rx.len() - at > MAX_CHUNK_LINE { Progress.Refused(400) } else { Progress.NeedMore },
+                }
+                let line = std.text.from_utf8_lossy(conn.rx.view_range(at, stop))
+                at = stop + 2
+                match hex_size(line) {
+                    .Some(size) => conn.phase = if size == 0 { Phase.Trailers } else { Phase.ChunkData(size) },
+                    .None => break Progress.Refused(400),
+                }
+            }
+            .ChunkData(left) => {
+                let have = conn.rx.len() - at
+                let take: u64 = if have < left { have } else { left }
+                keep_body(mut conn.body, conn.rx.view_range(at, at + take))
+                at += take
+                if take < left {
+                    conn.phase = .ChunkData(left - take)
+                    break Progress.NeedMore
+                }
+                conn.phase = .ChunkEnd
+            }
+            .ChunkEnd => {
+                if conn.rx.len() - at < 2 {
+                    break Progress.NeedMore
+                }
+                if conn.rx.byte(at) != '\r' || conn.rx.byte(at + 1) != '\n' {
+                    break Progress.Refused(400)
+                }
+                at += 2
+                conn.phase = .ChunkSize
+            }
+            .Trailers => {
+                let stop: u64 = match find_crlf(conn.rx, at) {
+                    .Some(i) => i,
+                    .None => break if conn.rx.len() - at > MAX_HEAD_BYTES { Progress.Refused(431) } else { Progress.NeedMore },
+                }
+                let blank = stop == at
+                at = stop + 2
+                if blank {
+                    break Progress.Ready
+                }
+            }
+        }
+    }
+    drop_front(mut conn.rx, at)
+    progress
+}
+
+priv fn reason(status: u16) -> str {
+    if status == 200 {
+        "OK"
+    } else if status == 202 {
+        "Accepted"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 401 {
+        "Unauthorized"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 405 {
+        "Method Not Allowed"
+    } else if status == 413 {
+        "Payload Too Large"
+    } else if status == 415 {
+        "Unsupported Media Type"
+    } else if status == 431 {
+        "Request Header Fields Too Large"
+    } else {
+        "Internal Server Error"
+    }
+}
+
+priv struct Response {
+    status: u16
+    body: str
+    content_type: str
+    extra: str = ""
+}
+
+priv fn plain(status: u16, body: str) -> Response {
+    Response { status: status, body: body.clone(), content_type: "text/plain; charset=UTF-8" }
+}
+
+priv fn empty_response(status: u16) -> Response {
+    Response { status: status, body: "", content_type: "" }
+}
+
+priv fn encode(response: Response, head_only: bool, close: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${response.status} ${reason(response.status)}\r\n")
+    if !response.content_type.is_empty() {
+        out.push_str("Content-Type: ${response.content_type}\r\n")
+    }
+    out.push_str(response.extra)
+    if close {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("Content-Length: ${response.body.len()}\r\n\r\n")
+    if !head_only {
+        out.push_str(response.body)
+    }
+    out
+}
+
+/// The token of an `Authorization: Bearer <token>` value.
+pub fn bearer_credential(value: str) -> Option<str> {
+    let trimmed: str = value.trim()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let d = std.text.decode_char(trimmed, i)
+        if std.text.is_whitespace(d.c) {
+            if lower(trimmed[0..i].clone()) != "bearer" {
+                return .None
+            }
+            return .Some(trimmed[i..trimmed.len()].clone().trim())
+        }
+        i += d.len
+    }
+    .None
+}
+
+/// Compares digests, so the time taken does not depend on where the tokens differ.
+pub fn tokens_equal(left: str, right: str) -> bool {
+    let a = std.crypto.sha256(std.bytes.of_str(left).view_of())
+    let b = std.crypto.sha256(std.bytes.of_str(right).view_of())
+    let diff: u8 = 0
+    for i in 0..32 {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+}
+
+priv fn is_authorized(request: Request, expected: str) -> bool {
+    if request.authorization is .Some(header) && bearer_credential(header) is .Some(token) {
+        return tokens_equal(token, expected)
+    }
+    false
+}
+
+priv fn has_json_content_type(request: Request) -> bool {
+    if request.content_type is .Some(value) {
+        let parts = value.split(";")
+        return !parts.is_empty() && lower(parts[0].trim()) == "application/json"
+    }
+    false
+}
+
+priv fn answer(request: Request, body: std.bytes.Bytes, file: Option<str>, token: Option<str>) -> Response
+    needs { Io, std.sys.FsSys, std.sys.Process }
+{
+    let parts = request.url.split("?")
+    if parts.is_empty() || parts[0] != "/mcp" {
+        return plain(404, "not found")
+    }
+    if request.method != "POST" {
+        return plain(405, "method not allowed")
+    }
+    if token is .Some(expected) && !is_authorized(request, expected) {
+        let refused = plain(401, "unauthorized")
+        refused.extra = "WWW-Authenticate: Bearer\r\n"
+        return refused
+    }
+    if !has_json_content_type(request) {
+        return plain(415, "unsupported media type")
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return plain(413, "payload too large")
+    }
+    // An object without an `id` is a notification: accepted, never executed.
+    if parse_line(body.view_of()) is .Some(value) && value.is_object() && value.get_view("id").is_none() {
+        return empty_response(202)
+    }
+    match handle(std.text.from_utf8_lossy(body.view_of()), file) {
+        .Some(payload) => Response { status: 200, body: payload.clone(), content_type: "application/json" },
+        .None => empty_response(202),
+    }
+}
+
+priv fn send(raw: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let sent: bool = try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+/// Appends what the socket holds; zero means the peer is gone.
+priv fn receive(raw: i32, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let count: u64 = try {
+        std.sys.Net.recv_upto(fd, mut into, RECV_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    let _ = std.os.into_raw(move fd)
+    count
+}
+
+/// Handles one readiness event; `false` means the connection is finished.
+priv fn serve(mut conn: Conn, file: Option<str>, token: Option<str>) -> bool
+    needs { Io, std.sys.FsSys, std.sys.Process, std.sys.Net }
+{
+    if receive(conn.raw, mut conn.rx) == 0 {
+        return false
+    }
+    loop {
+        match advance(mut conn) {
+            .NeedMore => return true,
+            .Continue => {
+                if !send(conn.raw, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n").view_of()) {
+                    return false
+                }
+            }
+            .Refused(status) => {
+                let _ = send(conn.raw, encode(plain(status, lower(reason(status))), false, true).view_of())
+                return false
+            }
+            .Ready => {
+                let request: Request = match std.mem.replace(mut conn.request, Option<Request>.None) {
+                    .Some(r) => r.clone(),
+                    .None => return false,
+                }
+                let response = answer(request, conn.body, file, token)
+                let bytes = encode(response, request.method == "HEAD", request.close)
+                conn.body = std.bytes.Bytes.new()
+                conn.phase = .Head
+                if !send(conn.raw, bytes.view_of()) || request.close {
+                    return false
+                }
+            }
+        }
+    }
+}
+
+priv fn is_loopback(addr: std.sys.SocketAddr) -> bool {
+    let ip = addr.ip().text()
+    if addr.is_v4() { ip.starts_with("127.") } else { ip == "::1" }
+}
+
+/// The token on the first line of `path`.
+pub fn load_auth_token(path: str) -> str needs { std.os.Libc } fails { AppError } {
+    let fd: std.os.Fd = try {
+        std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    } catch {
+        std.os.Errno { code } => fail from_errno(code, path),
+    }
+    defer std.os.close_quiet(move fd)
+    let bytes = read_log(fd, path)?
+    let contents: str = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => fail app_error(
+            "io_error",
+            "I/O error for $path: stream did not contain valid UTF-8",
+            "Check that the path exists and its filesystem is available, then retry.",
+        ),
+    }
+    let lines = contents.split("\n")
+    let token: str = if lines.is_empty() { "" } else { lines[0].trim() }
+    let chars: u64 = 0
+    for i in 0..token.len() {
+        if (token.byte(i) & 192) != 128 {
+            chars += 1
+        }
+    }
+    if chars < 16 {
+        fail config_error(
+            "auth token in $path is shorter than 16 characters",
+            "Put a token of at least 16 characters on the first line of the auth token file.",
+        )
+    }
+    token
+}
+
+priv fn net_error(e: std.sys.IoError, addr: str) -> AppError {
+    from_errno(io_code(e), addr)
+}
+
+priv fn accept_client(listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Conn>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    try {
+        let fd = std.sys.Net.accept(listener)?
+        let raw = std.os.into_raw(move fd)
+        let conn = new_conn(raw)
+        try {
+            std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable))?
+            conns.push(move conn)
+        } catch {
+            std.sys.IoError { .. } => close_client(raw, mut poller),
+        }
+    } catch {
+        // Out of descriptors and the like: back off instead of spinning on a ready listener.
+        std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.millis(100)),
+    }
+}
+
+priv fn close_client(raw: i32, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    // Closing the socket drops the registration anyway.
+    try {
+        std.sys.Poll.deregister(mut poller, raw)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("papercuts mcp http: could not stop watching a client"),
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+/// Moves the last connection into slot `i` and answers the new length.
+priv fn last_after_swap(mut conns: Vec<Conn>, i: u64) -> u64 {
+    let last = conns.len() - 1
+    if i != last {
+        conns.swap(i, last)
+    }
+    last
+}
+
+priv fn client_index(conns: Vec<Conn>, token: u64) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].raw.to_u64() == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn run_http(file: Option<str>, args: McpArgs)
+    needs { Io, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Poll } fails { AppError }
+{
+    let bind: std.sys.SocketAddr = args.bind ?? std.sys.SocketAddr.localhost(DEFAULT_PORT)
+    let token_path: Option<str> = match args.auth_token_file {
+        .Some(path) => .Some(path.clone()),
+        .None => match std.sys.Env.var("PAPERCUTS_AUTH_TOKEN_FILE") {
+            .Some(path) if !path.is_empty() => .Some(path.clone()),
+            _ => .None,
+        },
+    }
+    let token: Option<str> = if token_path is .Some(path) {
+        Option<str>.Some(load_auth_token(path)?)
+    } else {
+        Option<str>.None
+    }
+    let shown = bind.text()
+    if token.is_none() && !is_loopback(bind) {
+        fail config_error(
+            "refusing non-loopback HTTP bind $shown without an auth token",
+            "Bind a loopback address, or pass --auth-token-file PATH or set PAPERCUTS_AUTH_TOKEN_FILE.",
+        )
+    }
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(bind, std.sys.ListenOptions {})?
+    } catch {
+        e => fail net_error(e, shown),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail net_error(e, shown),
+    }
+    defer {
+        try {
+            std.sys.Poll.close(mut poller)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("papercuts mcp http: could not close the poller"),
+        }
+    }
+    let conns: Vec<Conn> = []
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Stdio.eprintln("papercuts mcp http listening on http://${bind.with_port(port).text()}/mcp")
+        // Ends only when polling itself fails.
+        while true {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+            for event in events {
+                if event.token.raw == LISTENER_TOKEN {
+                    accept_client(listener, mut poller, mut conns)
+                } else if client_index(conns, event.token.raw) is .Some(i) {
+                    if !serve(mut conns[i], file, token) {
+                        close_client(conns[i].raw, mut poller)
+                        // `i` came from `client_index`, so it is in range.
+                        conns.truncate(last_after_swap(mut conns, i))
+                    }
+                }
+            }
+        }
+    } catch {
+        e => fail net_error(e, shown),
+    }
+}

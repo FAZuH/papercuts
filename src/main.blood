@@ -1,0 +1,61 @@
+namespace papercuts
+
+priv fn run_command(cli: Cli, now: i64) -> u8 needs { Io, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Poll } fails { AppError } {
+    match cli.command {
+        .Add(args) => {
+            let reply = run_add(args, cli.file, now)?
+            write_success(reply.data.clone(), cli.pretty, reply.meta)?
+            0
+        }
+        .List(args) => {
+            let listing = run_list(args, cli.file, now)?
+            match args.format {
+                .Md => write_output(render_markdown(listing))?,
+                .Table => write_output(render_table(listing, now))?,
+                .Json => write_success(listing_json(listing), cli.pretty, listing.meta)?,
+            }
+            0
+        }
+        .Resolve(args) => {
+            let reply = run_resolve(args, cli.file, now)?
+            write_success(reply.data.clone(), cli.pretty, reply.meta)?
+            0
+        }
+        .Schema(target) => {
+            write_success(contract_json(target), cli.pretty, Meta {})?
+            0
+        }
+        .Doctor => {
+            let done = run_doctor(cli.file)?
+            write_success(done.reply.data.clone(), cli.pretty, done.reply.meta)?
+            if done.healthy { 0 } else { 1 }
+        }
+        .Mcp(args) => {
+            run_mcp(cli.file, args)?
+            0
+        }
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { Io, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Poll } fails { AppError } {
+    match parse_cli(args)? {
+        .Print(text) => {
+            write_output(text)?
+            0
+        }
+        .Run(cli) => {
+            let now = effective_now()?
+            run_command(cli, now)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { Io, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    // A closed pipe must surface as `EPIPE`, not end the process.
+    std.sys.Process.ignore_sigpipe()
+    try {
+        run_cli(std.os.args())?
+    } catch {
+        e => write_error(e),
+    }
+}

@@ -1,0 +1,147 @@
+namespace papercuts
+
+pub struct ResolveArgs {
+    ids: Vec<str> = []
+    note: Option<str> = .None
+    agent: Option<str> = .None
+    dry_run: bool = false
+}
+
+priv fn is_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_pc_prefix(s: str) -> bool {
+    s.len() >= 3 && s.is_char_boundary(3) && ascii_lower(s[0..3].clone()) == "pc_"
+}
+
+priv fn normalize_prefix(input: str) -> str fails { AppError } {
+    let prefix: str = if has_pc_prefix(input) { input[3..input.len()].clone() } else { input.clone() }
+    if prefix.len() < 4 || !is_hex(prefix) {
+        fail invalid_argument(
+            "invalid papercut ID prefix '$input'",
+            "Use `papercuts list --status all` and pass at least 4 hexadecimal digits, with optional pc_ prefix.",
+        )
+    }
+    ascii_lower(prefix)
+}
+
+priv fn match_id(prefix: str, items: Vec<ListItem>) -> str fails { AppError } {
+    let candidates: Vec<str> = []
+    for item in items {
+        let id = item.cut.id.clone()
+        if has_pc_prefix(id) && ascii_lower(id[3..id.len()].clone()).starts_with(prefix) {
+            candidates.push(id)
+        }
+    }
+    candidates.sort()
+    if candidates.is_empty() {
+        fail not_found(
+            "no papercut matches ID prefix '$prefix'",
+            "Run `papercuts list --status all` and retry with a listed ID.",
+        )
+    }
+    if candidates.len() > 1 {
+        fail ambiguous_id(prefix, candidates)
+    }
+    candidates[0].clone()
+}
+
+priv struct Outcome {
+    changed: bool
+    already: Vec<str>
+    records: Vec<ListItem>
+}
+
+/// Read, fold, decide and append inside the caller's one critical section.
+priv fn apply(mut fd: std.os.Fd, path: str, prefixes: Vec<str>, args: ResolveArgs, ts: str, agent: str) -> Outcome needs { std.os.Libc } fails { AppError } {
+    let bytes = read_log(fd, path)?
+    let folded = fold_bytes(bytes.view_of())
+    let ids: Vec<str> = []
+    for prefix in prefixes {
+        ids.push(match_id(prefix, folded.items)?)
+    }
+    ids.sort()
+    let unique: Vec<str> = []
+    for id in ids {
+        if unique.is_empty() || unique[unique.len() - 1] != id {
+            unique.push(id.clone())
+        }
+    }
+    let records: Vec<ListItem> = []
+    let already: Vec<str> = []
+    let events = std.bytes.Bytes.new()
+    let changed = false
+    for id in unique {
+        for item in folded.items {
+            if item.cut.id != id {
+                continue
+            }
+            let resolution: Option<Resolution> = if item.resolution is .Some(r) {
+                already.push(id.clone())
+                Option<Resolution>.Some(Resolution { ts: r.ts.clone(), agent: r.agent.clone(), note: r.note.clone() })
+            } else {
+                if !args.dry_run {
+                    let event = ResolveRecord { id: id.clone(), ts: ts.clone(), agent: agent.clone(), note: args.note.clone() }
+                    events.push_str(render(resolve_json(event), false))
+                    events.push_byte('\n')
+                }
+                Option<Resolution>.Some(Resolution { ts: ts.clone(), agent: agent.clone(), note: args.note.clone() })
+            }
+            records.push(ListItem { cut: item.cut.clone(), resolution: resolution })
+        }
+    }
+    if events.len() > 0 {
+        append_records(mut fd, path, bytes.view_of(), events.to_str() ?? "")?
+        changed = true
+    }
+    Outcome { changed: changed, already: already, records: records }
+}
+
+pub fn run_resolve(args: ResolveArgs, file: Option<str>, now: i64) -> Reply needs { Io, std.sys.FsSys } fails { AppError } {
+    let prefixes: Vec<str> = []
+    for id in args.ids {
+        prefixes.push(normalize_prefix(id)?)
+    }
+    let resolved = discover(file)?
+    if args.agent is .Some(a) && is_blank(a) {
+        fail invalid_input(
+            "agent name cannot be empty or whitespace-only",
+            "Pass a non-empty --agent NAME or omit the flag.",
+        )
+    }
+    let (agent, source) = resolve_agent(args.agent)
+    let ts = format_ts(now)
+    let fd: std.os.Fd = if args.dry_run { open_shared(resolved.path)? } else { open_exclusive(resolved.path, false)? }
+    defer std.os.close_quiet(move fd)
+    let outcome = apply(mut fd, resolved.path, prefixes, args, ts, agent)?
+    let warnings: Vec<str> = []
+    if outcome.already.len() == outcome.records.len() {
+        warnings.push("already resolved")
+    } else if !outcome.already.is_empty() {
+        let noun = if outcome.already.len() == 1 { "ID" } else { "IDs" }
+        warnings.push("already resolved: ${outcome.already.len()} $noun (${std.text.join(outcome.already, ", ")})")
+    } else if args.dry_run {
+        warnings.push("dry run; no resolve event appended")
+    }
+    let data: J = if args.ids.len() <= 1 {
+        .Obj([m("changed", .Flag(outcome.changed)), m("record", item_json(outcome.records[0]))])
+    } else {
+        let list: Vec<J> = []
+        for item in outcome.records {
+            list.push(item_json(item))
+        }
+        .Obj([m("changed", .Flag(outcome.changed)), m("records", .Arr(list))])
+    }
+    Reply {
+        data: move data,
+        meta: Meta { file: .Some(resolved.path.clone()), agent_source: .Some(source), warnings: warnings },
+    }
+}
