@@ -1,7 +1,6 @@
 namespace papercuts
 
-// Ported from tests/cli.rs, starting at `add_stdin_validation_duplicate_and_exact_id`. Test names
-// match the Rust functions.
+// Black-box tests for add, list, resolve, doctor, store discovery, errors and races.
 
 priv fn cli_run_file(dir: str, file: str, args: Vec<str>) -> Run
     needs { std.sys.Env, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError }
@@ -84,7 +83,7 @@ priv fn cli_error(run: Run, exit: i64, code: str) needs { std.test.Asserts } {
     assert run.stdout == ""
     assert field(run.stderr, "ok") == "false"
     assert field(run.stderr, "error.code") == code
-    // Rust got these from deserializing `ErrorEnvelope`.
+    // Every error envelope carries all of these.
     assert field(run.stderr, "error.message") != "<missing>"
     assert field(run.stderr, "error.details") != "<missing>"
     assert field(run.stderr, "error.retryable") != "<missing>"
@@ -251,7 +250,7 @@ priv fn cli_has_git_ancestor(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// The version declared in package.blood, the counterpart of `CARGO_PKG_VERSION`.
+/// The version declared in package.blood.
 priv fn cli_package_version() -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
     let version: str = "<no version in package.blood>"
     for line in cli_read("package.blood")?.lines() {
@@ -791,7 +790,7 @@ test "discovery_precedence_virtual_empty_and_data_dir_env" {
 test "global_default_store_semantics_and_isolation" {
     provide { std.sys.Host, std.sys.FsSys } {
         let dir = new_sandbox()?
-        // The Rust test runs from the package checkout; this is the sandbox's stand-in for it.
+        // A stand-in for running from inside a repository checkout.
         std.sys.Fs.make_dir_all("$dir/checkout/.git")?
         let checkout = cli_realpath(dir, "$dir/checkout")?
         let data_home = "$dir/data"

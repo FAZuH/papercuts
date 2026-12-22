@@ -6,7 +6,7 @@ Machine-facing contract for agents working in this repo.
 
 `papercuts` is a CLI written in Blood (load the `blood` skill before editing) that lets AI agents log friction into an append-only JSONL file. Agent-only tool: JSON envelopes on stdout, structured errors on stderr, stable exit codes. The normative contract is the output of `papercuts schema` — treat it as law. Deliberate deviations from the rust-agent-cli skill: exit 74 extension, diagnose-only doctor, no --quiet.
 
-The Rust sources (`src/**/*.rs`, `tests/*.rs`, `Cargo.toml`) are the pre-port implementation, kept as a parity reference. The CI and release workflows still build them; they are not migrated to Blood. A `target` symlink left by cargo stops Blood from loading the package: delete the link.
+The CI and release workflows under `.github/` still run cargo and are not migrated to Blood: they fail until ported. A leftover `target` symlink from an older cargo build stops Blood from loading the package: delete the link.
 
 ## Build and gate
 

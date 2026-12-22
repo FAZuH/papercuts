@@ -1,7 +1,7 @@
 namespace papercuts
 
-// Port of the first block of `tests/cli.rs`: evidence capture and redaction, stderr evidence
-// files, and success envelope shapes. Test names are the Rust function names.
+// Black-box tests for evidence capture and redaction, stderr evidence files, and success
+// envelope shapes.
 
 const EV_TS: str = "2026-07-09T18:30:00.123Z"
 
@@ -864,7 +864,7 @@ test "every_command_success_envelope_deserializes" {
         assert ev_str(schema.stdout, "data.commands.add.flags.--stderr-file").contains("4096")
         assert ev_str(schema.stdout, "data.commands.resolve.output.two_or_more")
             == "{changed,records:[...]}; IDs are canonicalized, sorted, and duplicate inputs collapse; mixed already-resolved IDs warn with a sorted count/list"
-        // The Rust `exit_code_map()`: a code shared by two errors keeps the later description.
+        // A code shared by two errors keeps the later description.
         assert ev_raw(schema.stdout, "data.exit_codes")
             == r#"{"0":"success or empty result","1":"doctor findings","2":"invalid arguments","65":"invalid input data including ambiguous ID","66":"missing explicit file or unknown ID","70":"internal error","74":"I/O error","75":"lock timeout; retryable","77":"permission denied","78":"configuration error"}"#
         drop_sandbox(dir)?

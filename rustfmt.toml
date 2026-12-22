@@ -1,4 +1,0 @@
-unstable_features = true
-# This allows us easily text substitution (especially with `sed`)
-imports_granularity = "Item"
-group_imports = "StdExternalCrate"
