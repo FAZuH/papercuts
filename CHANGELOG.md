@@ -1,3 +1,5 @@
+## [0.1.3](https://github.com/FAZuH/papercuts/compare/v0.1.2...v0.1.3) (2026-12-25)
+
 ## [0.1.2](https://github.com/FAZuH/papercuts/compare/v0.1.1...v0.1.2) (2026-12-11)
 
 
