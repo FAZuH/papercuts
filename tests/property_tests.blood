@@ -1,0 +1,271 @@
+namespace papercuts
+
+// Small generated event sequences against the real fold, plus `parse_since` / `compute_id` laws.
+// Each property runs 25 cases per seed: 200 cases over the 8 default seeds.
+
+const PROP_ID1: str = "pc_000000000001"
+const PROP_ID2: str = "pc_000000000002"
+const PROP_ID3: str = "pc_000000000003"
+const PROP_ORPHAN: str = "pc_000000000099"
+const PROP_TS: str = "2026-07-09T00:00:00.000Z"
+
+priv fn prop_cut_line(id: str, text: str, severity: Severity) -> str {
+    let cut = CutRecord {
+        id: id.clone(),
+        ts: PROP_TS,
+        agent: "tester",
+        text: text.clone(),
+        tags: [],
+        severity: severity,
+        cwd: "/tmp",
+        repo: .None,
+        evidence: .None,
+    }
+    render(cut_json(cut), false)
+}
+
+priv fn prop_resolve_line(id: str) -> str {
+    render(resolve_json(ResolveRecord { id: id.clone(), ts: PROP_TS, agent: "tester", note: .None }), false)
+}
+
+// Event codes: 0..=3 are cuts, 4..=6 resolves, 7 a malformed line, 8 an unknown event.
+
+priv fn prop_id(event: u64) -> str {
+    if event <= 1 || event == 4 {
+        PROP_ID1
+    } else if event == 2 || event == 5 {
+        PROP_ID2
+    } else if event == 3 {
+        PROP_ID3
+    } else {
+        PROP_ORPHAN
+    }
+}
+
+priv fn prop_text(event: u64) -> str {
+    if event == 0 {
+        "first"
+    } else if event == 1 {
+        "conflicting payload"
+    } else if event == 2 {
+        "second"
+    } else {
+        "third"
+    }
+}
+
+priv fn prop_line(event: u64) -> str {
+    if event <= 3 {
+        let severity: Severity = if event == 1 { .Blocker } else if event == 2 { .Major } else { .Minor }
+        prop_cut_line(prop_id(event), prop_text(event), severity)
+    } else if event <= 6 {
+        prop_resolve_line(prop_id(event))
+    } else if event == 7 {
+        "nope"
+    } else {
+        "{\"kind\":\"future\",\"id\":\"x\"}"
+    }
+}
+
+priv fn prop_events(mut rng: std.rand.Rng) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..rng.below(13) {
+        out.push(rng.below(9))
+    }
+    out
+}
+
+/// The physical file holds every event; `torn` leaves the final line unterminated.
+priv fn prop_log(events: Vec<u64>, torn: bool) -> str {
+    let lines: Vec<str> = []
+    for event in events {
+        lines.push(prop_line(event))
+    }
+    let out = std.text.join(lines, "\n")
+    if !torn && !out.is_empty() {
+        out.push("\n")
+    }
+    out
+}
+
+/// How many leading events the fold sees.
+priv fn prop_effective(events: Vec<u64>, torn: bool) -> u64 {
+    if torn && !events.is_empty() { events.len() - 1 } else { events.len() }
+}
+
+priv fn prop_fold(text: str) -> FoldResult {
+    fold_bytes(std.bytes.of_str(text).view_of())
+}
+
+priv fn prop_sorted_before(a: ListItem, b: ListItem) -> bool {
+    if a.cut.severity.rank() != b.cut.severity.rank() {
+        return a.cut.severity.rank() > b.cut.severity.rank()
+    }
+    match a.cut.ts.cmp(b.cut.ts) {
+        .Greater => true,
+        .Equal => a.cut.id.cmp(b.cut.id) is .Less,
+        .Less => false,
+    }
+}
+
+test "fold first wins and resolve anywhere" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..25 {
+        let events = prop_events(mut rng)
+        let torn = rng.below(2) == 1
+        let first_text: Map<str, str> = Map.new()
+        let resolved: Set<str> = Set.new()
+        for i in 0..prop_effective(events, torn) {
+            let event = events[i]
+            if event <= 3 {
+                if !first_text.contains(prop_id(event)) {
+                    first_text.insert(prop_id(event), prop_text(event))
+                }
+            } else if event <= 6 {
+                let _ = resolved.insert(prop_id(event))
+            }
+        }
+        let bytes = prop_log(events, torn)
+        let folded = prop_fold(bytes)
+        std.test.assert_eq("item count; bytes: $bytes", folded.items.len(), first_text.len())
+        for item in folded.items {
+            let id = item.cut.id.clone()
+            std.test.assert_eq(
+                "first-wins text for $id; bytes: $bytes",
+                item.cut.text.clone(),
+                first_text.lookup(id) ?? "<no cut>",
+            )
+            std.test.assert_eq("status for $id; bytes: $bytes", item.is_resolved(), resolved.contains(id))
+        }
+        for i in 1..folded.items.len() {
+            if !prop_sorted_before(folded.items[i - 1], folded.items[i]) {
+                std.test.fail_msg("sort order violated at $i; bytes: $bytes")
+            }
+        }
+    }
+}
+
+test "parse since relative matches clock math" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let now: i64 = parse_ts("2026-07-09T18:30:00Z") ?? 0
+    assert now != 0
+    for _ in 0..25 {
+        let n = rng.below(31)
+        let days = rng.below(2) == 1
+        let input: str = if days { "${n}d" } else { "${n}h" }
+        let got = parse_since(input, now)?
+        let hours: i64 = if days { n.to_i64() * 24 } else { n.to_i64() }
+        std.test.assert_eq("input $input", got, now - hours * 3_600_000_000)
+    }
+}
+
+test "compute id is deterministic tag order insensitive and well formed" (seed: u64) {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let tag_pool: Vec<str> = ["a", "b", "c"]
+    let rng = std.rand.seeded(seed)
+    for _ in 0..25 {
+        let text: str = ""
+        for _ in 0..rng.below(13) {
+            let at = rng.below(alphabet.len())
+            text.push(alphabet[at..at + 1])
+        }
+        let tags: Vec<str> = []
+        for _ in 0..rng.below(5) {
+            tags.push(tag_pool[rng.below(3)].clone())
+        }
+        let reversed: Vec<str> = []
+        for i in 0..tags.len() {
+            reversed.push(tags[tags.len() - 1 - i].clone())
+        }
+        let a = compute_id(PROP_TS, "tester", text, .Minor, tags)
+        let b = compute_id(PROP_TS, "tester", text, .Minor, reversed)
+        let shown = std.text.join(tags, ",")
+        std.test.assert_eq("tag order changed id for text $text tags $shown", a.clone(), b)
+        std.test.assert_eq("length of id $a", a.len(), 15)
+        if !a.starts_with("pc_") {
+            std.test.fail_msg("prefix of id $a")
+        }
+        for i in 3..a.len() {
+            if !std.text.is_ascii_hexdigit(a.byte(i)) {
+                std.test.fail_msg("non-hex digit in id $a")
+            }
+        }
+    }
+}
+
+test "fold never panics on arbitrary bytes and ids stay unique" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for case in 0..25 {
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..rng.below(201) {
+            bytes.push_byte(rng.below(256).to_u8())
+        }
+        let folded = fold_bytes(bytes.view_of())
+        let ids: Set<str> = Set.new()
+        for item in folded.items {
+            let _ = ids.insert(item.cut.id.clone())
+            if parse_ts(item.cut.ts).is_none() {
+                std.test.fail_msg("item ts must parse: ${item.cut.ts}")
+            }
+        }
+        std.test.assert_eq("duplicate id after fold: seed $seed case $case", ids.len(), folded.items.len())
+    }
+}
+
+priv fn prop_expect(mut expected: Vec<str>, count: u64, label: str) {
+    if count > 0 {
+        let plural = if count == 1 { "" } else { "s" }
+        expected.push("skipped $count $label$plural")
+    }
+}
+
+test "fold warning counts match generated anomalies" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..25 {
+        let events = prop_events(mut rng)
+        let torn = rng.below(2) == 1
+        let cut_ids: Set<str> = Set.new()
+        let resolve_ids: Set<str> = Set.new()
+        let malformed: u64 = 0
+        let unknown: u64 = 0
+        let dup_cuts: u64 = 0
+        let dup_resolves: u64 = 0
+        for i in 0..prop_effective(events, torn) {
+            let event = events[i]
+            if event <= 3 {
+                if !cut_ids.insert(prop_id(event)) {
+                    dup_cuts += 1
+                }
+            } else if event <= 6 {
+                if !resolve_ids.insert(prop_id(event)) {
+                    dup_resolves += 1
+                }
+            } else if event == 7 {
+                malformed += 1
+            } else {
+                unknown += 1
+            }
+        }
+        let orphans: u64 = 0
+        for id in resolve_ids.items_view() {
+            if !cut_ids.contains(id) {
+                orphans += 1
+            }
+        }
+        let torn_count: u64 = if torn && !events.is_empty() { 1 } else { 0 }
+        let expected: Vec<str> = []
+        prop_expect(mut expected, torn_count, "torn final line")
+        prop_expect(mut expected, malformed, "malformed line")
+        prop_expect(mut expected, unknown, "unknown event")
+        prop_expect(mut expected, dup_cuts, "duplicate cut")
+        prop_expect(mut expected, dup_resolves, "duplicate resolve")
+        prop_expect(mut expected, orphans, "orphan resolve")
+        let bytes = prop_log(events, torn)
+        let folded = prop_fold(bytes)
+        std.test.assert_eq(
+            "warning counts; bytes: $bytes",
+            std.text.join(folded.warnings, "\n"),
+            std.text.join(expected, "\n"),
+        )
+    }
+}

@@ -1,0 +1,1122 @@
+namespace papercuts
+
+// Black-box tests for add, list, resolve, doctor, store discovery, errors and races.
+
+priv fn cli_run_file(dir: str, file: str, args: Vec<str>) -> Run
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError }
+{
+    let full: Vec<str> = ["--file", file.clone()]
+    for arg in args {
+        full.push(arg.clone())
+    }
+    run_args(dir, full)?
+}
+
+/// `run_in` for stdin that is not valid UTF-8.
+priv fn cli_run_bytes(dir: str, args: Vec<str>, stdin: Vec<u8>) -> Run
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError }
+{
+    let child = std.sys.spawn_io(test_command(dir, args, []), std.sys.SpawnOptions.piped())?
+    let _ = try child.write_all(stdin.view_of())
+    child.close_stdin()
+    cli_to_run(std.sys.IoChild.close(move child)?)
+}
+
+priv fn cli_to_run(out: std.sys.Output) -> Run {
+    let code: i64 = match out.status {
+        .Code(n) => n.to_i64(),
+        _ => -1,
+    }
+    Run { code: code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+/// Runs one child per argument list, with at most `width` alive at once.
+priv fn cli_race(dir: str, argvs: Vec<Vec<str>>, width: u64) -> Vec<Run>
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError }
+{
+    let commands: Vec<std.sys.Command> = []
+    for args in argvs {
+        commands.push(test_command(dir, args, []))
+    }
+    let runs: Vec<Run> = []
+    for out in std.sys.run_batch(commands, width)? {
+        runs.push(cli_to_run(out))
+    }
+    runs
+}
+
+/// Runs a system tool (`git`, `chmod`, `realpath`) with the sandbox environment.
+priv fn cli_tool(dir: str, program: str, args: Vec<str>) -> Run
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: dir.clone(),
+        env: .Some(test_env(dir, [])),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000,
+    }
+    let commands: Vec<std.sys.Command> = []
+    commands.push(move command)
+    let outputs = std.sys.run_batch(commands, 1)?
+    cli_to_run(outputs[0])
+}
+
+priv fn cli_realpath(dir: str, path: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError }
+{
+    let out = cli_tool(dir, "realpath", [path.clone()])?
+    assert out.code == 0
+    out.stdout.trim().clone()
+}
+
+priv fn cli_success(run: Run) needs { std.test.Asserts } {
+    assert run.stderr == ""
+    assert run.code == 0
+    assert field(run.stdout, "ok") == "true"
+}
+
+priv fn cli_error(run: Run, exit: i64, code: str) needs { std.test.Asserts } {
+    assert run.code == exit
+    assert run.stdout == ""
+    assert field(run.stderr, "ok") == "false"
+    assert field(run.stderr, "error.code") == code
+    // Every error envelope carries all of these.
+    assert field(run.stderr, "error.message") != "<missing>"
+    assert field(run.stderr, "error.details") != "<missing>"
+    assert field(run.stderr, "error.retryable") != "<missing>"
+    assert field(run.stderr, "error.suggested_fix") != ""
+    assert field(run.stderr, "error.suggested_fix") != "<missing>"
+    assert field(run.stderr, "meta.contract") == "1"
+}
+
+/// Adds `text` as agent `tester`, expects success and returns the new ID.
+priv fn cli_add(dir: str, file: str, text: str) -> str
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process, std.test.Asserts } fails { std.sys.IoError }
+{
+    let run = cli_run_file(dir, file, ["add", text.clone(), "--agent", "tester"])?
+    cli_success(run)
+    field(run.stdout, "data.record.id")
+}
+
+/// Adds a tagged cut with the clock set to `now`, expects success and returns the new ID.
+priv fn cli_add_at(dir: str, file: str, now: str, text: str, severity: str, tag: str) -> str
+    needs { std.sys.Env, std.sys.FsSys, std.sys.Process, std.test.Asserts } fails { std.sys.IoError }
+{
+    let args: Vec<str> = [
+        "--file", file.clone(), "add", text.clone(), "--agent", "tester",
+        "--severity", severity.clone(), "--tag", tag.clone(),
+    ]
+    let run = run_in(dir, args, "", ["PAPERCUTS_NOW=$now"])?
+    cli_success(run)
+    field(run.stdout, "data.record.id")
+}
+
+/// The length of the array at `path`; `u64.MAX` when there is no array there.
+priv fn cli_len(json: str, path: str) -> u64 {
+    match parse_line(std.bytes.of_str(field(json, path)).view_of()) {
+        .Some(value) if value.is_array() => value.len(),
+        _ => std.u64.MAX,
+    }
+}
+
+priv fn cli_sorted_keys(json: str) -> str {
+    let keys: Vec<str> = []
+    match parse_line(std.bytes.of_str(json).view_of()) {
+        .Some(value) => {
+            match value {
+                .Object { keys: names, .. } => {
+                    for i in 0..names.len() {
+                        keys.push(std.buf.get(names, i).clone())
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    keys.sort()
+    std.text.join(keys, ",")
+}
+
+priv fn cli_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn cli_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn cli_append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let log = cli_read(path)?
+    log.push(text)
+    cli_write(path, log)?
+}
+
+priv fn cli_line_count(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    cli_read(path)?.lines().len()
+}
+
+/// A minor open cut by agent `a` whose text is its own ID.
+priv fn cli_plain_cut(id: str) -> str {
+    "{\"agent\":\"a\",\"cwd\":\"/tmp\",\"id\":\"$id\",\"kind\":\"cut\",\"repo\":null,\"severity\":\"minor\",\"tags\":[],\"text\":\"$id\",\"ts\":\"2026-07-09T00:00:00.000Z\"}"
+}
+
+priv fn cli_is_json(text: str) -> bool {
+    parse_line(std.bytes.of_str(text).view_of()).is_some()
+}
+
+priv fn cli_finding_kinds(json: str) -> Vec<str> {
+    let kinds: Vec<str> = []
+    let count = cli_len(json, "data.findings")
+    if count != std.u64.MAX {
+        for i in 0..count {
+            kinds.push(field(json, "data.findings.$i.kind"))
+        }
+    }
+    kinds
+}
+
+priv fn cli_fold_counts(warnings: Vec<str>) -> Map<str, u64> needs { std.test.Asserts } {
+    let counts: Map<str, u64> = Map.new()
+    for warning in warnings {
+        let parts = warning.split(" ")
+        let count: u64 = std.num.parse_u64(parts[1]) ?? std.u64.MAX
+        assert count != std.u64.MAX
+        let label: str = warning[parts[0].len() + parts[1].len() + 2..warning.len()].clone()
+        let key: str = if label.starts_with("malformed line") {
+            "malformed"
+        } else if label.starts_with("torn final line") {
+            "torn"
+        } else if label.starts_with("unknown event") {
+            "unknown"
+        } else if label.starts_with("duplicate cut") {
+            "duplicate_cut"
+        } else if label.starts_with("duplicate resolve") {
+            "duplicate_resolve"
+        } else if label.starts_with("orphan resolve") {
+            "orphan_resolve"
+        } else {
+            "unknown fold warning label: $label"
+        }
+        assert !key.starts_with("unknown fold warning label")
+        counts.insert(move key, count)
+    }
+    counts
+}
+
+priv fn cli_doctor_counts(kinds: Vec<str>) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for kind in kinds {
+        let key: str = if kind == "malformed" {
+            "malformed"
+        } else if kind == "torn_line" {
+            "torn"
+        } else if kind == "unknown_kind" {
+            "unknown"
+        } else if kind == "duplicate_cut" {
+            "duplicate_cut"
+        } else if kind == "orphan_resolve" {
+            "orphan_resolve"
+        } else {
+            continue
+        }
+        let seen: u64 = counts.lookup(key) ?? 0
+        counts.insert(move key, seen + 1)
+    }
+    counts
+}
+
+priv fn cli_expect_one_of_each_damage(counts: Map<str, u64>) needs { std.test.Asserts } {
+    assert counts.len() == 5
+    assert (counts.lookup("malformed") ?? 0) == 1
+    assert (counts.lookup("unknown") ?? 0) == 1
+    assert (counts.lookup("duplicate_cut") ?? 0) == 1
+    assert (counts.lookup("orphan_resolve") ?? 0) == 1
+    assert (counts.lookup("torn") ?? 0) == 1
+}
+
+priv fn cli_has_git_ancestor(path: str) -> bool needs { std.sys.Fs } {
+    loop (dir: str = path.clone()) {
+        if path_exists(path_join(dir, ".git")) {
+            break true
+        }
+        match path_parent(dir) {
+            .Some(parent) => continue(parent),
+            .None => break false,
+        }
+    }
+}
+
+/// The version declared in package.blood.
+priv fn cli_package_version() -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let version: str = "<no version in package.blood>"
+    for line in cli_read("package.blood")?.lines() {
+        if line.trim().starts_with("version:") {
+            version = line.split("\"")[1].clone()
+        }
+    }
+    version
+}
+
+test "add_stdin_validation_duplicate_and_exact_id" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let tagged: Vec<str> = [
+            "--file", file.clone(), "add", "-", "--agent", "tester",
+            "--severity", "major", "--tag", "z", "--tag", "a",
+        ]
+        let first = run_in(dir, tagged, "ouch\n", [])?
+        cli_success(first)
+        assert field(first.stdout, "data.record.id") == "pc_6d26611bad4c"
+        assert field(first.stdout, "data.record.tags") == "[\"a\",\"z\"]"
+
+        let second = cli_run_file(dir, file, [
+            "add", "ouch", "--agent", "tester", "--severity", "major", "--tag", "z", "--tag", "a",
+        ])?
+        cli_success(second)
+        assert field(second.stdout, "data.changed") == "false"
+        assert cli_len(second.stdout, "meta.warnings") == 1
+        assert cli_line_count(file)? == 1
+
+        let blank = run_in(dir, ["--file", file.clone(), "add"], " \n", [])?
+        cli_error(blank, 65, "invalid_input")
+        let large: str = ""
+        for _ in 0..10_001 {
+            large.push("x")
+        }
+        cli_error(cli_run_file(dir, file, ["add", move large])?, 65, "invalid_input")
+        drop_sandbox(dir)?
+    }
+}
+
+test "list_filters_sorts_limits_since_and_markdown" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let _ = cli_add_at(dir, file, "2026-07-01T00:00:00Z", "old blocker", "blocker", "ops")?
+        let _ = cli_add_at(dir, file, "2026-07-09T17:00:00Z", "new minor", "minor", "shell")?
+        let _ = cli_add_at(dir, file, "2026-07-09T18:00:00Z", "new major", "major", "ops")?
+
+        let limited = cli_run_file(dir, file, ["list", "--limit", "1"])?
+        cli_success(limited)
+        assert field(limited.stdout, "data.items.0.text") == "old blocker"
+        assert field(limited.stdout, "data.total") == "3"
+        assert field(limited.stdout, "data.truncated") == "true"
+
+        let since = run_in(
+            dir,
+            ["--file", file.clone(), "list", "--since", "2h", "--tag", "ops"],
+            "",
+            ["PAPERCUTS_NOW=2026-07-09T19:00:00Z"],
+        )?
+        cli_success(since)
+        assert cli_len(since.stdout, "data.items") == 1
+        assert field(since.stdout, "data.items.0.text") == "new major"
+
+        let markdown = cli_run_file(dir, file, ["list", "--format", "md", "--severity", "major"])?
+        assert markdown.code == 0
+        assert markdown.stderr == ""
+        assert markdown.stdout.starts_with("## Major\n")
+        assert markdown.stdout.contains("new major — tester")
+        assert !cli_is_json(markdown.stdout)
+        cli_error(cli_run_file(dir, file, ["list", "--since", "2026-07-09"])?, 2, "invalid_argument")
+        drop_sandbox(dir)?
+    }
+}
+
+test "list_sorts_rfc3339_offsets_by_instant_not_text" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/offsets.jsonl"
+        let earlier = "{\"agent\":\"a\",\"cwd\":\"/tmp\",\"id\":\"pc_111111111111\",\"kind\":\"cut\",\"repo\":null,\"severity\":\"minor\",\"tags\":[],\"text\":\"earlier\",\"ts\":\"2026-07-09T10:00:00+02:00\"}"
+        let later = "{\"agent\":\"a\",\"cwd\":\"/tmp\",\"id\":\"pc_222222222222\",\"kind\":\"cut\",\"repo\":null,\"severity\":\"minor\",\"tags\":[],\"text\":\"later\",\"ts\":\"2026-07-09T09:00:00Z\"}"
+        cli_write(file, "$earlier\n$later\n")?
+        let listed = cli_run_file(dir, file, ["list"])?
+        cli_success(listed)
+        assert field(listed.stdout, "data.items.0.text") == "later"
+        drop_sandbox(dir)?
+    }
+}
+
+test "resolve_prefix_errors_and_idempotence_are_structured" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let id = cli_add(dir, file, "resolve me")?
+        let prefix: str = id[3..7].clone()
+        let first = cli_run_file(dir, file, ["resolve", std.text.ascii_upper_str(prefix), "--agent", "fixer"])?
+        cli_success(first)
+        assert field(first.stdout, "data.changed") == "true"
+        let second = cli_run_file(dir, file, ["resolve", id.clone(), "--agent", "fixer"])?
+        cli_success(second)
+        assert field(second.stdout, "data.changed") == "false"
+        assert field(second.stdout, "meta.warnings") == "[\"already resolved\"]"
+
+        cli_error(cli_run_file(dir, file, ["resolve", "abc"])?, 2, "invalid_argument")
+        let unknown = cli_run_file(dir, file, ["resolve", "deadbeef"])?
+        cli_error(unknown, 66, "not_found")
+        assert field(unknown.stderr, "error.message") == "no papercut matches ID prefix 'deadbeef'"
+        assert field(unknown.stderr, "error.suggested_fix")
+            == "Run `papercuts list --status all` and retry with a listed ID."
+
+        let missing_file = "$dir/missing.jsonl"
+        let missing = cli_run_file(dir, missing_file, ["resolve", "deadbeef"])?
+        cli_error(missing, 66, "not_found")
+        assert field(missing.stderr, "error.message") == "papercuts file not found: $dir/missing.jsonl"
+        assert field(missing.stderr, "error.suggested_fix")
+            == "Run `papercuts add` to create the file or pass an existing --file PATH."
+
+        let ambiguous = "$dir/ambiguous.jsonl"
+        let one = cli_plain_cut("pc_abcd00000000")
+        let two = cli_plain_cut("pc_abcd11111111")
+        cli_write(ambiguous, "$one\n$two\n")?
+        let envelope = cli_run_file(dir, ambiguous, ["resolve", "abcd"])?
+        cli_error(envelope, 65, "ambiguous_id")
+        assert field(envelope.stderr, "error.details.candidates")
+            == "[\"pc_abcd00000000\",\"pc_abcd11111111\"]"
+        drop_sandbox(dir)?
+    }
+}
+
+test "multi_resolve_is_atomic_deterministic_and_idempotent" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let first = cli_add(dir, file, "multi first")?
+        let second = cli_add(dir, file, "multi second")?
+        let before = cli_read(file)?
+
+        let invalid = cli_run_file(dir, file, ["resolve", first.clone(), "deadbeef", "--agent", "fixer"])?
+        cli_error(invalid, 66, "not_found")
+        assert cli_read(file)? == before
+
+        let resolved = cli_run_file(dir, file, [
+            "resolve", second.clone(), first.clone(), "--agent", "fixer", "--note", "batch",
+        ])?
+        cli_success(resolved)
+        assert field(resolved.stdout, "data.changed") == "true"
+        assert cli_len(resolved.stdout, "data.records") == 2
+        let expected: Vec<str> = [first.clone(), second.clone()]
+        expected.sort()
+        assert field(resolved.stdout, "data.records.0.id") == expected[0]
+        assert field(resolved.stdout, "data.records.1.id") == expected[1]
+        assert cli_line_count(file)? == 4
+
+        let lines = cli_read(file)?.lines()
+        assert lines.len() == 4
+        assert field(lines[2], "kind") == "resolve"
+        assert field(lines[3], "kind") == "resolve"
+        assert field(lines[2], "id") == expected[0]
+        assert field(lines[3], "id") == expected[1]
+        for i in 2..lines.len() {
+            assert cli_sorted_keys(lines[i]) == "agent,id,kind,note,ts"
+            assert field(lines[i], "ts") == "2026-07-09T18:30:00.123Z"
+            assert field(lines[i], "agent") == "fixer"
+            assert field(lines[i], "note") == "batch"
+        }
+        let listed = cli_run_file(dir, file, ["list", "--status", "resolved"])?
+        cli_success(listed)
+        assert cli_len(listed.stdout, "data.items") == 2
+        assert field(listed.stdout, "data.items.0.resolution.agent") == "fixer"
+        assert field(listed.stdout, "data.items.0.resolution.note") == "batch"
+        assert field(listed.stdout, "data.items.1.resolution.agent") == "fixer"
+        assert field(listed.stdout, "data.items.1.resolution.note") == "batch"
+
+        let duplicate = cli_run_file(dir, file, ["resolve", first.clone(), first.clone(), "--agent", "fixer"])?
+        cli_success(duplicate)
+        assert field(duplicate.stdout, "data.changed") == "false"
+        assert cli_len(duplicate.stdout, "data.records") == 1
+        assert field(duplicate.stdout, "meta.warnings") == "[\"already resolved\"]"
+        assert cli_line_count(file)? == 4
+        drop_sandbox(dir)?
+    }
+}
+
+test "mixed_multi_resolve_warns_with_sorted_already_resolved_ids" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let first = cli_add(dir, file, "mixed first")?
+        let second = cli_add(dir, file, "mixed second")?
+        cli_success(cli_run_file(dir, file, ["resolve", first.clone(), "--agent", "fixer"])?)
+
+        let mixed = cli_run_file(dir, file, ["resolve", second.clone(), first.clone(), "--agent", "fixer"])?
+        cli_success(mixed)
+        assert field(mixed.stdout, "data.changed") == "true"
+        assert field(mixed.stdout, "meta.warnings") == "[\"already resolved: 1 ID ($first)\"]"
+
+        let all = cli_run_file(dir, file, ["resolve", first.clone(), second.clone(), "--agent", "fixer"])?
+        cli_success(all)
+        assert field(all.stdout, "data.changed") == "false"
+        assert field(all.stdout, "meta.warnings") == "[\"already resolved\"]"
+        drop_sandbox(dir)?
+    }
+}
+
+test "multi_resolve_with_ambiguous_prefix_is_atomic_and_returns_sorted_candidates" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let valid = cli_add(dir, file, "valid multi resolve")?
+        let one = cli_plain_cut("pc_abcd11111111")
+        let two = cli_plain_cut("pc_abcd00000000")
+        cli_append(file, "$one\n$two\n")?
+        let before = cli_read(file)?
+
+        let envelope = cli_run_file(dir, file, ["resolve", valid.clone(), "abcd"])?
+        cli_error(envelope, 65, "ambiguous_id")
+        assert field(envelope.stderr, "error.details.candidates")
+            == "[\"pc_abcd00000000\",\"pc_abcd11111111\"]"
+        assert cli_read(file)? == before
+        drop_sandbox(dir)?
+    }
+}
+
+test "multi_resolve_heals_a_torn_tail_and_keeps_first_resolution" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let first = cli_add(dir, file, "first torn batch")?
+        let second = cli_add(dir, file, "second torn batch")?
+        cli_append(file, "{\"kind\":")?
+        cli_success(cli_run_file(dir, file, [
+            "resolve", second.clone(), first.clone(), "--agent", "fixer", "--note", "first",
+        ])?)
+        let log = cli_read(file)?
+        assert log.ends_with("\n")
+        let listed = cli_run_file(dir, file, ["list", "--status", "resolved"])?
+        cli_success(listed)
+        assert cli_len(listed.stdout, "data.items") == 2
+        assert field(listed.stdout, "data.items.0.resolution.note") == "first"
+        assert field(listed.stdout, "data.items.1.resolution.note") == "first"
+
+        let first_resolution = "{\"agent\":\"later\",\"id\":\"$first\",\"kind\":\"resolve\",\"note\":\"later\",\"ts\":\"2026-07-09T18:30:00.123Z\"}"
+        cli_write(file, "$log$first_resolution\n")?
+        let relisted = cli_run_file(dir, file, ["list", "--status", "resolved"])?
+        cli_success(relisted)
+        let at: u64 = if field(relisted.stdout, "data.items.0.id") == first { 0 } else { 1 }
+        assert field(relisted.stdout, "data.items.$at.id") == first
+        assert field(relisted.stdout, "data.items.$at.resolution.note") == "first"
+        drop_sandbox(dir)?
+    }
+}
+
+test "concurrent_multi_resolves_share_one_critical_section" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let first = cli_add(dir, file, "concurrent multi first")?
+        let second = cli_add(dir, file, "concurrent multi second")?
+        let argvs: Vec<Vec<str>> = []
+        for _ in 0..4 {
+            argvs.push(["--file", file.clone(), "resolve", first.clone(), second.clone(), "--agent", "race"])
+        }
+        let changed: u64 = 0
+        for run in cli_race(dir, argvs, 4)? {
+            cli_success(run)
+            if field(run.stdout, "data.changed") == "true" {
+                changed += 1
+            }
+        }
+        assert changed == 1
+        assert cli_line_count(file)? == 4
+        drop_sandbox(dir)?
+    }
+}
+
+test "structured_error_exit_matrix_and_help_exceptions" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let missing = "$dir/missing.jsonl"
+        cli_error(cli_run_file(dir, missing, ["list"])?, 66, "not_found")
+        cli_error(run_args(dir, ["list", "--format", "jsonl"])?, 2, "invalid_argument")
+        cli_error(run_in(dir, ["schema"], "", ["PAPERCUTS_NOW=not-a-time"])?, 78, "config_error")
+        cli_error(cli_run_file(dir, missing, ["add", " ", "--agent", "tester"])?, 65, "invalid_input")
+        let bad: Vec<u8> = [255]
+        let invalid_utf8 = cli_run_bytes(dir, ["--file", missing.clone(), "add", "-", "--agent", "tester"], bad)?
+        cli_error(invalid_utf8, 65, "invalid_input")
+        cli_error(cli_run_file(dir, dir, ["list"])?, 74, "io_error")
+
+        let help = run_args(dir, ["--help"])?
+        assert help.code == 0
+        assert help.stderr == ""
+        assert help.stdout.contains("Usage:")
+        let version = run_args(dir, ["--version"])?
+        assert version.code == 0
+        let expected = cli_package_version()?
+        assert version.stdout == "papercuts $expected\n"
+        drop_sandbox(dir)?
+    }
+}
+
+test "agent_resolution_order_and_sources_are_pinned" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/unused.jsonl"
+        let invoke: Vec<str> = ["--file", file.clone(), "add", "x", "--dry-run"]
+
+        let fallback = run_in(dir, invoke, "", [])?
+        cli_success(fallback)
+        assert field(fallback.stdout, "data.record.agent") == "unknown"
+        assert field(fallback.stdout, "meta.agent_source") == "default"
+
+        let claude = run_in(dir, invoke, "", ["CLAUDECODE=1"])?
+        cli_success(claude)
+        assert field(claude.stdout, "data.record.agent") == "claude-code"
+        assert field(claude.stdout, "meta.agent_source") == "detected"
+
+        let codex = run_in(dir, invoke, "", ["CODEX_TEST=1", "CURSOR_TEST=1"])?
+        cli_success(codex)
+        assert field(codex.stdout, "data.record.agent") == "codex"
+
+        let cursor = run_in(dir, invoke, "", ["CURSOR_TEST=1"])?
+        cli_success(cursor)
+        assert field(cursor.stdout, "data.record.agent") == "cursor"
+
+        let env = run_in(dir, invoke, "", ["PAPERCUTS_AGENT=from-env", "CLAUDECODE=1"])?
+        cli_success(env)
+        assert field(env.stdout, "data.record.agent") == "from-env"
+        assert field(env.stdout, "meta.agent_source") == "env"
+
+        let flag = run_in(
+            dir,
+            ["--file", file.clone(), "add", "x", "--agent", "from-flag", "--dry-run"],
+            "",
+            ["PAPERCUTS_AGENT=from-env"],
+        )?
+        cli_success(flag)
+        assert field(flag.stdout, "data.record.agent") == "from-flag"
+        assert field(flag.stdout, "meta.agent_source") == "flag"
+        assert !std.sys.Fs.exists(file)?
+        drop_sandbox(dir)?
+    }
+}
+
+test "mutation_dry_runs_do_not_write" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let dry_add = "$dir/nested/cuts.jsonl"
+        let added = cli_run_file(dir, dry_add, ["add", "preview", "--agent", "a", "--dry-run"])?
+        cli_success(added)
+        assert field(added.stdout, "data.changed") == "false"
+        assert !std.sys.Fs.exists(dry_add)?
+
+        let file = "$dir/cuts.jsonl"
+        let id = cli_add(dir, file, "resolve preview")?
+        let before = cli_read(file)?
+        let resolved = cli_run_file(dir, file, ["resolve", id.clone(), "--agent", "a", "--dry-run"])?
+        cli_success(resolved)
+        assert field(resolved.stdout, "data.changed") == "false"
+        assert field(resolved.stdout, "data.record.status") == "resolved"
+        assert cli_read(file)? == before
+        drop_sandbox(dir)?
+    }
+}
+
+test "permission_denied_is_exit_77" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        cli_write(file, "{}\n")?
+        assert cli_tool(dir, "chmod", ["000", file.clone()])?.code == 0
+        let output = cli_run_file(dir, file, ["list"])?
+        assert cli_tool(dir, "chmod", ["600", file.clone()])?.code == 0
+        cli_error(output, 77, "permission_denied")
+        drop_sandbox(dir)?
+    }
+}
+
+test "lock_timeout_is_retryable_exit_75" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let _ = cli_add(dir, file, "locked")?
+        let output = std.sys.Fs.with_lock(file, .Exclusive) { cli_run_file(dir, file, ["list"])? }?
+        cli_error(output, 75, "lock_timeout")
+        assert field(output.stderr, "error.retryable") == "true"
+        drop_sandbox(dir)?
+    }
+}
+
+test "doctor_reports_all_core_findings_and_recomputed_ids" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let added = cli_run_file(dir, file, ["add", "valid", "--agent", "tester"])?
+        cli_success(added)
+        let ts = field(added.stdout, "data.record.ts")
+        let good_line = cli_read(file)?
+        let bad_id = "{\"agent\":\"tester\",\"cwd\":\"/tmp\",\"id\":\"pc_000000000000\",\"kind\":\"cut\",\"repo\":null,\"severity\":\"minor\",\"tags\":[],\"text\":\"bad\",\"ts\":\"$ts\"}"
+        let damage: str = "$good_line$bad_id\n"
+        damage.push("{\"kind\":\"future\"}\n")
+        damage.push("{\"kind\":\"resolve\",\"id\":\"pc_deadbeef0000\",\"ts\":\"2026-07-09T00:00:00.000Z\",\"agent\":\"a\",\"note\":null}\n")
+        damage.push("<<<<<<< HEAD\n")
+        damage.push("{\"kind\":")
+        cli_append(file, damage)?
+
+        let output = cli_run_file(dir, file, ["doctor"])?
+        assert output.code == 1
+        assert output.stderr == ""
+        assert field(output.stdout, "ok") == "true"
+        let kinds = cli_finding_kinds(output.stdout)
+        assert kinds.contains("duplicate_cut")
+        assert kinds.contains("id_conflict")
+        assert kinds.contains("unknown_kind")
+        assert kinds.contains("orphan_resolve")
+        assert kinds.contains("conflict_marker")
+        assert kinds.contains("torn_line")
+        assert field(output.stdout, "data.healthy") == "false"
+        drop_sandbox(dir)?
+    }
+}
+
+test "torn_tail_self_heals_on_add" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        cli_write(file, "{\"kind\":\"cut\"")?
+        let added = cli_run_file(dir, file, ["add", "after tear", "--agent", "tester"])?
+        cli_success(added)
+        assert field(added.stdout, "data.changed") == "true"
+        let log = cli_read(file)?
+        assert log.ends_with("\n")
+        assert log.split("\n").len() == 3
+        let listed = cli_run_file(dir, file, ["list"])?
+        cli_success(listed)
+        assert cli_len(listed.stdout, "data.items") == 1
+        assert field(listed.stdout, "data.items.0.text") == "after tear"
+        assert field(listed.stdout, "meta.warnings").contains("malformed")
+        drop_sandbox(dir)?
+    }
+}
+
+test "doctor_finding_counts_match_fold_bytes_warning_counts" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let valid_id = compute_id("2026-07-09T00:00:00.000Z", "a", "valid", .Minor, [])
+        let malformed = "{\"agent\":\"a\",\"cwd\":\"/tmp\",\"id\":\"pc_000000000000\",\"kind\":\"cut\",\"repo\":null,\"severity\":\"minor\",\"tags\":[],\"text\":\"malformed\",\"ts\":\"not-a-time\"}"
+        let valid = "{\"agent\":\"a\",\"cwd\":\"/tmp\",\"id\":\"$valid_id\",\"kind\":\"cut\",\"repo\":null,\"severity\":\"minor\",\"tags\":[],\"text\":\"valid\",\"ts\":\"2026-07-09T00:00:00.000Z\"}"
+        let orphan = "{\"agent\":\"a\",\"id\":\"pc_deadbeef0000\",\"kind\":\"resolve\",\"note\":null,\"ts\":\"2026-07-09T00:00:00.000Z\"}"
+        let unknown = "{\"kind\":\"future\"}"
+        cli_write(file, "$malformed\n$valid\n$orphan\n$valid\n$unknown\n{\"kind\":")?
+
+        let folded = fold_bytes(std.sys.Fs.read(file)?.view_of())
+        let output = cli_run_file(dir, file, ["doctor"])?
+        assert output.code == 1
+        assert output.stderr == ""
+        assert field(output.stdout, "ok") == "true"
+
+        cli_expect_one_of_each_damage(cli_fold_counts(folded.warnings))
+        cli_expect_one_of_each_damage(cli_doctor_counts(cli_finding_kinds(output.stdout)))
+        drop_sandbox(dir)?
+    }
+}
+
+test "discovery_precedence_virtual_empty_and_data_dir_env" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let root = "$dir/repo"
+        let nested = "$root/a/b"
+        std.sys.Fs.make_dir_all(nested)?
+        cli_write("$root/.git", "gitdir: elsewhere\n")?
+        let data_home = "$dir/data"
+        let custom_dir = "$dir/custom"
+        let env_file = "$dir/env.jsonl"
+        let flag_file = "$dir/flag.jsonl"
+        let default_file = "$data_home/papercuts/log.jsonl"
+        let dry: Vec<str> = ["add", "x", "--agent", "a", "--dry-run"]
+
+        // Inside a repo the default store is still the global data-dir file.
+        let in_repo = run_in(nested, dry, "", ["XDG_DATA_HOME=$data_home", "PAPERCUTS_DATA_DIR"])?
+        cli_success(in_repo)
+        assert field(in_repo.stdout, "meta.file") == default_file
+
+        // Empty env overrides are ignored.
+        let empties = run_in(
+            nested,
+            dry,
+            "",
+            ["XDG_DATA_HOME=$data_home", "PAPERCUTS_FILE=", "PAPERCUTS_DATA_DIR="],
+        )?
+        cli_success(empties)
+        assert field(empties.stdout, "meta.file") == default_file
+
+        let custom = run_in(
+            nested,
+            dry,
+            "",
+            ["XDG_DATA_HOME=$data_home", "PAPERCUTS_DATA_DIR=$custom_dir"],
+        )?
+        cli_success(custom)
+        assert field(custom.stdout, "meta.file") == "$custom_dir/log.jsonl"
+
+        let env_wins = run_in(
+            nested,
+            dry,
+            "",
+            ["PAPERCUTS_DATA_DIR=$custom_dir", "PAPERCUTS_FILE=$env_file"],
+        )?
+        cli_success(env_wins)
+        assert field(env_wins.stdout, "meta.file") == env_file
+
+        let flag = run_in(
+            nested,
+            ["--file", flag_file.clone(), "add", "x", "--agent", "a", "--dry-run"],
+            "",
+            ["PAPERCUTS_FILE=$env_file", "PAPERCUTS_DATA_DIR"],
+        )?
+        cli_success(flag)
+        assert field(flag.stdout, "meta.file") == flag_file
+        // A dry run must not create the default file.
+        assert !std.sys.Fs.exists(default_file)?
+
+        let empty = run_in(nested, ["list"], "", ["XDG_DATA_HOME=$data_home", "PAPERCUTS_DATA_DIR"])?
+        cli_success(empty)
+        assert cli_len(empty.stdout, "data.items") == 0
+        assert field(empty.stdout, "meta.warnings").contains("no papercuts file")
+        // Neither must `list`.
+        assert !std.sys.Fs.exists(default_file)?
+
+        cli_error(run_in(nested, ["list"], "", ["HOME", "PAPERCUTS_DATA_DIR"])?, 78, "config_error")
+        drop_sandbox(dir)?
+    }
+}
+
+test "global_default_store_semantics_and_isolation" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        // A stand-in for running from inside a repository checkout.
+        std.sys.Fs.make_dir_all("$dir/checkout/.git")?
+        let checkout = cli_realpath(dir, "$dir/checkout")?
+        let data_home = "$dir/data"
+        let env_file = "$dir/env.jsonl"
+        let global_log = "$data_home/papercuts/log.jsonl"
+        let global_env: Vec<str> = ["XDG_DATA_HOME=$data_home", "PAPERCUTS_DATA_DIR"]
+
+        cli_write(env_file, "")?
+        let overridden = run_in(
+            checkout,
+            ["list"],
+            "",
+            ["XDG_DATA_HOME=$data_home", "PAPERCUTS_FILE=$env_file", "PAPERCUTS_DATA_DIR"],
+        )?
+        cli_success(overridden)
+        // PAPERCUTS_FILE overrides the system data dir.
+        assert field(overridden.stdout, "meta.file") == env_file
+        assert cli_len(overridden.stdout, "data.items") == 0
+
+        let listed = run_in(checkout, ["list"], "", global_env)?
+        cli_success(listed)
+        assert field(listed.stdout, "meta.file") == global_log
+        assert field(listed.stdout, "meta.warnings").contains("no papercuts file")
+        // `list` must not create the global file.
+        assert !std.sys.Fs.exists(global_log)?
+
+        cli_error(run_in(checkout, ["-g", "list"], "", ["PAPERCUTS_DATA_DIR"])?, 2, "invalid_argument")
+        cli_error(run_in(checkout, ["--global", "list"], "", ["PAPERCUTS_DATA_DIR"])?, 2, "invalid_argument")
+
+        let added = run_in(checkout, ["add", "global cut", "--agent", "tester"], "", global_env)?
+        cli_success(added)
+        // `add` must create the global store dirs.
+        assert std.sys.Fs.exists(global_log)?
+        assert field(added.stdout, "data.record.repo") == checkout
+
+        let again = run_in(checkout, ["list"], "", global_env)?
+        cli_success(again)
+        assert field(again.stdout, "data.count") == "1"
+        assert field(again.stdout, "data.items.0.text") == "global cut"
+
+        let doctor = run_in(checkout, ["doctor"], "", global_env)?
+        cli_success(doctor)
+        assert field(doctor.stdout, "data.healthy") == "true"
+
+        cli_error(run_in(checkout, ["list"], "", ["HOME", "PAPERCUTS_DATA_DIR"])?, 78, "config_error")
+        drop_sandbox(dir)?
+    }
+}
+
+test "global_default_relative_xdg_data_home_is_unresolvable" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        cli_error(
+            run_in(dir, ["list"], "", ["XDG_DATA_HOME=relative/path", "HOME", "PAPERCUTS_DATA_DIR"])?,
+            78,
+            "config_error",
+        )
+        drop_sandbox(dir)?
+    }
+}
+
+test "fixed_clock_fresh_state_is_byte_deterministic_and_retry_is_duplicate_safe" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let first = cli_run_file(dir, file, ["add", "same", "--agent", "tester"])?
+        assert first.code == 0
+        std.sys.Fs.remove(file)?
+        let fresh = cli_run_file(dir, file, ["add", "same", "--agent", "tester"])?
+        assert first.stdout == fresh.stdout
+        let retry = cli_run_file(dir, file, ["add", "same", "--agent", "tester"])?
+        cli_success(retry)
+        assert field(retry.stdout, "data.changed") == "false"
+        drop_sandbox(dir)?
+    }
+}
+
+test "eight_way_distinct_add_race_loses_no_lines" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let argvs: Vec<Vec<str>> = []
+        for item in 0..4 {
+            for thread_id in 0..8 {
+                argvs.push(["--file", file.clone(), "add", "thread-$thread_id-item-$item", "--agent", "race"])
+            }
+        }
+        for run in cli_race(dir, argvs, 8)? {
+            assert run.stderr == ""
+            assert run.code == 0
+        }
+        let lines = cli_read(file)?.lines()
+        assert lines.len() == 32
+        for line in lines {
+            assert cli_is_json(line)
+        }
+        drop_sandbox(dir)?
+    }
+}
+
+test "eight_way_identical_add_race_appends_once" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let argvs: Vec<Vec<str>> = []
+        for _ in 0..8 {
+            argvs.push(["--file", file.clone(), "add", "identical", "--agent", "race"])
+        }
+        let changed: u64 = 0
+        for run in cli_race(dir, argvs, 8)? {
+            cli_success(run)
+            if field(run.stdout, "data.changed") == "true" {
+                changed += 1
+            }
+        }
+        assert changed == 1
+        assert cli_line_count(file)? == 1
+        drop_sandbox(dir)?
+    }
+}
+
+test "eight_way_resolve_race_appends_once" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let id = cli_add(dir, file, "resolve race")?
+        let argvs: Vec<Vec<str>> = []
+        for _ in 0..8 {
+            argvs.push(["--file", file.clone(), "resolve", id.clone(), "--agent", "race"])
+        }
+        let changed: u64 = 0
+        for run in cli_race(dir, argvs, 8)? {
+            cli_success(run)
+            if field(run.stdout, "data.changed") == "true" {
+                changed += 1
+            }
+        }
+        assert changed == 1
+        assert cli_line_count(file)? == 2
+        drop_sandbox(dir)?
+    }
+}
+
+test "hash_length_prefix_and_tag_sort_are_pinned" {
+    let a = compute_id("2026-07-09T18:30:00.123Z", "tester", "ouch", .Major, ["a", "z"])
+    let b = compute_id("2026-07-09T18:30:00.123Z", "tester", "ouc", .Major, ["z", "ha"])
+    let unsorted = compute_id("2026-07-09T18:30:00.123Z", "tester", "ouch", .Major, ["z", "a"])
+    assert a == "pc_6d26611bad4c"
+    assert a == unsorted
+    assert a != b
+}
+
+test "env_papercuts_file_nonexistent_returns_not_found" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let output = run_in(dir, ["list"], "", ["PAPERCUTS_FILE=@D/missing.jsonl"])?
+        cli_error(output, 66, "not_found")
+        drop_sandbox(dir)?
+    }
+}
+
+test "relative_file_resolves_against_cwd" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let output = run_args(dir, ["--file", "rel/path.jsonl", "add", "x", "--agent", "a", "--dry-run"])?
+        cli_success(output)
+        let canonical = cli_realpath(dir, dir)?
+        assert field(output.stdout, "meta.file").starts_with("$canonical/")
+        drop_sandbox(dir)?
+    }
+}
+
+test "markdown_format_is_byte_deterministic" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let id = cli_add(dir, file, "determinism")?
+        let first = cli_run_file(dir, file, ["list", "--format", "md"])?
+        assert first.code == 0
+        assert !first.stdout.is_empty()
+        assert first.stdout.contains("determinism")
+        assert first.stdout.contains(id)
+        let second = cli_run_file(dir, file, ["list", "--format", "md"])?
+        assert second.code == 0
+        assert first.stdout == second.stdout
+        drop_sandbox(dir)?
+    }
+}
+
+test "table_format_renders_rows_age_footer_and_is_byte_deterministic" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let blocker_id = cli_add_at(dir, file, "2026-07-01T00:00:00Z", "old blocker", "blocker", "ops")?
+        let _ = cli_add_at(dir, file, "2026-07-09T18:00:00Z", "new major", "major", "shell")?
+
+        let full = cli_run_file(dir, file, ["list", "--format", "table"])?
+        assert full.code == 0
+        assert full.stderr == ""
+        let table = full.stdout.clone()
+        assert table.starts_with("ID")
+        assert table.contains("SEVERITY")
+        assert table.contains("STATUS")
+        assert table.contains("AGE")
+        assert table.contains("AGENT")
+        assert table.contains("TEXT")
+        assert table.contains("TAGS")
+        assert table.contains(blocker_id)
+        assert table.contains("blocker")
+        assert table.contains("open")
+        assert table.contains("old blocker")
+        assert table.contains("tester")
+        assert table.contains("ops")
+        assert table.contains("new major")
+        assert table.contains("30m")
+        assert table.contains("8d")
+        assert !cli_is_json(table)
+
+        let limited = cli_run_file(dir, file, ["list", "--format", "table", "--limit", "1"])?
+        assert limited.code == 0
+        assert limited.stderr == ""
+        assert limited.stdout.contains(blocker_id)
+        assert !limited.stdout.contains("new major")
+        assert limited.stdout.contains("… 1 more (raise --limit)")
+
+        let repeat = cli_run_file(dir, file, ["list", "--format", "table"])?
+        assert repeat.code == 0
+        assert full.stdout == repeat.stdout
+        drop_sandbox(dir)?
+    }
+}
+
+test "table_format_empty_result_prints_placeholder_and_warning" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        cli_write(file, "")?
+        let output = cli_run_file(dir, file, ["list", "--format", "table"])?
+        assert output.code == 0
+        assert output.stderr == ""
+        assert output.stdout.starts_with("ID")
+        assert output.stdout.contains("no matching papercuts")
+        assert output.stdout.contains("note: no papercuts matched; try --status all or broader filters")
+        drop_sandbox(dir)?
+    }
+}
+
+test "help_lists_subcommand_and_flag_descriptions" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let root = run_args(dir, ["--help"])?
+        assert root.code == 0
+        assert root.stdout.contains("File a papercut ('-' reads text from stdin)")
+        assert root.stdout.contains("List papercuts (default: open only, severity-first then newest)")
+        assert root.stdout.contains("Mark one or more papercuts resolved")
+        assert root.stdout.contains("Print the machine contract for self-orientation")
+        assert root.stdout.contains("Validate the log file (diagnose-only)")
+        // Root help must not offer -g/--global.
+        assert !root.stdout.contains("--global")
+        let add = run_args(dir, ["add", "--help"])?.stdout.clone()
+        assert add.contains("reads from stdin")
+        assert add.contains("drives the severity-first sort")
+        assert add.contains("without appending")
+        let list = run_args(dir, ["list", "--help"])?.stdout.clone()
+        assert list.contains("Max items to show")
+        assert list.contains("md/table")
+        let resolve = run_args(dir, ["resolve", "--help"])?.stdout.clone()
+        assert resolve.contains("leading hyphens accepted")
+        drop_sandbox(dir)?
+    }
+}
+
+test "doctor_reports_gitignored_finding" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let git_available = try {
+            cli_tool(dir, "git", ["--version"])?.code == 0
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if git_available {
+            let repo = "$dir/repo"
+            std.sys.Fs.make_dir_all(repo)?
+            assert cli_tool(dir, "git", ["-C", repo.clone(), "init"])?.code == 0
+            cli_write("$repo/.gitignore", ".papercuts.jsonl\n")?
+
+            let log = "$repo/.papercuts.jsonl"
+            let added = run_in(repo, ["--file", log.clone(), "add", "gitignored cut", "--agent", "a"], "", [])?
+            cli_success(added)
+
+            let output = run_in(repo, ["--file", log.clone(), "doctor"], "", [])?
+            assert output.code == 1
+            assert output.stderr == ""
+            assert field(output.stdout, "ok") == "true"
+            assert field(output.stdout, "data.healthy") == "false"
+            assert cli_finding_kinds(output.stdout).contains("gitignored")
+        }
+        drop_sandbox(dir)?
+    }
+}
+
+test "error_envelope_matrix" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = new_sandbox()?
+        let file = "$dir/cuts.jsonl"
+        let missing = "$dir/missing.jsonl"
+        let outside = "$dir/outside"
+        std.sys.Fs.make_dir_all(outside)?
+
+        let ambiguous = "$dir/ambiguous.jsonl"
+        let one = cli_plain_cut("pc_abcd00000000")
+        let two = cli_plain_cut("pc_abcd11111111")
+        cli_write(ambiguous, "$one\n$two\n")?
+
+        cli_error(run_args(dir, ["list", "--format", "jsonl"])?, 2, "invalid_argument")
+        cli_error(cli_run_file(dir, file, ["add", " ", "--agent", "tester"])?, 65, "invalid_input")
+        cli_error(cli_run_file(dir, missing, ["list"])?, 66, "not_found")
+        // The HOME/config-78 assertion does not hold inside a git checkout.
+        if !cli_has_git_ancestor(dir) {
+            cli_error(
+                run_in(outside, ["list"], "", ["HOME=", "PAPERCUTS_DATA_DIR"])?,
+                78,
+                "config_error",
+            )
+        }
+        cli_error(cli_run_file(dir, ambiguous, ["resolve", "abcd"])?, 65, "ambiguous_id")
+        drop_sandbox(dir)?
+    }
+}

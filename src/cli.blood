@@ -1,0 +1,547 @@
+namespace papercuts
+
+pub const VERSION: str = "0.1.2"
+
+const FIX: str = "Run `papercuts --help` or `papercuts schema` for accepted commands and values."
+
+pub struct McpArgs {
+    http: bool = false
+    bind: Option<std.sys.SocketAddr> = .None
+    auth_token_file: Option<str> = .None
+}
+
+pub enum Command {
+    Add(AddArgs)
+    List(ListArgs)
+    Resolve(ResolveArgs)
+    Schema(SchemaTarget)
+    Doctor
+    Mcp(McpArgs)
+}
+
+pub struct Cli {
+    file: Option<str>
+    pretty: bool
+    command: Command
+}
+
+/// A command line is either something to run or text to print (help, version).
+pub enum Parsed {
+    Run(Cli)
+    Print(str)
+}
+
+priv struct Opt {
+    name: str
+    /// Placeholder of the value; empty for a flag.
+    value: str
+    repeat: bool = false
+    /// The value may itself start with `-`.
+    hyphen: bool = false
+    choices: str = ""
+}
+
+priv fn options(command: str) -> Vec<Opt> {
+    let out: Vec<Opt> = [Opt { name: "file", value: "PATH" }, Opt { name: "pretty", value: "" }]
+    if command == "add" {
+        out.push(Opt { name: "agent", value: "AGENT" })
+        out.push(Opt { name: "tag", value: "TAGS", repeat: true })
+        out.push(Opt { name: "severity", value: "SEVERITY", choices: "minor, major, blocker" })
+        out.push(Opt { name: "cmd", value: "TEXT", hyphen: true })
+        out.push(Opt { name: "exit", value: "N" })
+        out.push(Opt { name: "stderr-file", value: "PATH" })
+        out.push(Opt { name: "evidence", value: "TEXT", hyphen: true })
+        out.push(Opt { name: "dry-run", value: "" })
+    } else if command == "list" {
+        out.push(Opt { name: "status", value: "STATUS", choices: "open, resolved, all" })
+        out.push(Opt { name: "agent", value: "AGENT" })
+        out.push(Opt { name: "tag", value: "TAG" })
+        out.push(Opt { name: "severity", value: "SEVERITY", choices: "minor, major, blocker" })
+        out.push(Opt { name: "since", value: "SINCE" })
+        out.push(Opt { name: "limit", value: "LIMIT" })
+        out.push(Opt { name: "format", value: "FORMAT", choices: "json, md, table" })
+    } else if command == "resolve" {
+        out.push(Opt { name: "note", value: "NOTE", hyphen: true })
+        out.push(Opt { name: "agent", value: "AGENT" })
+        out.push(Opt { name: "dry-run", value: "" })
+    } else if command == "mcp" {
+        out.push(Opt { name: "http", value: "" })
+        out.push(Opt { name: "bind", value: "ADDR" })
+        out.push(Opt { name: "auth-token-file", value: "PATH" })
+    }
+    out
+}
+
+priv fn usage_line(command: str) -> str {
+    if command == "" {
+        "papercuts [OPTIONS] <COMMAND>"
+    } else if command == "add" {
+        "papercuts add [OPTIONS] [TEXT]"
+    } else if command == "resolve" {
+        "papercuts resolve [OPTIONS] <ID>..."
+    } else if command == "schema" {
+        "papercuts schema [OPTIONS] [TARGET]"
+    } else {
+        "papercuts $command [OPTIONS]"
+    }
+}
+
+priv fn usage_error(body: str) -> AppError {
+    invalid_argument("error: $body\n\nFor more information, try '--help'.\n", FIX)
+}
+
+priv fn with_usage(body: str, command: str) -> AppError {
+    usage_error("$body\n\nUsage: ${usage_line(command)}")
+}
+
+priv fn takes_positional(command: str) -> bool {
+    command == "add" || command == "resolve" || command == "schema"
+}
+
+priv fn unexpected(arg: str, command: str) -> AppError {
+    if arg.starts_with("-") && takes_positional(command) {
+        with_usage("unexpected argument '$arg' found\n\n  tip: to pass '$arg' as a value, use '-- $arg'", command)
+    } else {
+        with_usage("unexpected argument '$arg' found", command)
+    }
+}
+
+priv fn possible(opt: Opt) -> str {
+    if opt.choices.is_empty() { "" } else { "\n  [possible values: ${opt.choices}]" }
+}
+
+priv fn split_choices(choices: str) -> Vec<str> {
+    choices.split(", ")
+}
+
+priv fn value_tip(value: str, choices: str) -> str {
+    match similar(value, split_choices(choices)) {
+        .Some(found) => "\n\n  tip: a similar value exists: '$found'",
+        .None => "",
+    }
+}
+
+priv fn commands() -> Vec<str> {
+    ["add", "log", "list", "resolve", "schema", "doctor", "mcp", "help"]
+}
+
+priv fn unknown_command(name: str) -> AppError {
+    let tip: str = match similar(name, commands()) {
+        .Some(found) => "\n\n  tip: a similar subcommand exists: '$found'",
+        .None => "",
+    }
+    with_usage("unrecognized subcommand '$name'$tip", "")
+}
+
+priv fn option_usage(command: str, name: str) -> str {
+    for opt in options(command) {
+        if opt.name == name && !opt.value.is_empty() {
+            return "--$name <${opt.value}>"
+        }
+    }
+    "--$name"
+}
+
+priv fn long_names(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for opt in options(command) {
+        out.push(opt.name.clone())
+    }
+    out.push("help")
+    if command == "" {
+        out.push("version")
+    }
+    out
+}
+
+/// The positional part of a usage line that lists the flags already used.
+priv fn positional_usage(command: str, given: bool) -> str {
+    if command == "" {
+        " <COMMAND>"
+    } else if command == "add" {
+        if given { " <TEXT>" } else { " [TEXT]" }
+    } else if command == "resolve" {
+        " <ID>..."
+    } else if command == "schema" {
+        if given { " <TARGET>" } else { " [TARGET]" }
+    } else {
+        ""
+    }
+}
+
+priv fn listed_usage(command: str, names: Vec<str>, given: bool) -> str {
+    let out: str = if command == "" { "papercuts" } else { "papercuts $command" }
+    for name in names {
+        out.push(" ")
+        out.push(option_usage(command, name))
+    }
+    out.push(positional_usage(command, given))
+    out
+}
+
+/// An unknown `--name`: suggest a flag of this command, or of a command named later on.
+priv fn unknown_flag(name: str, command: str, seen: Seen, later: Vec<str>) -> AppError {
+    let head = "unexpected argument '--$name' found"
+    if similar(name, long_names(command)) is .Some(found) {
+        let names: Vec<str> = seen.order.clone()
+        if !names.contains(found) {
+            names.push(found.clone())
+        }
+        let usage = listed_usage(command, names, !seen.positionals.is_empty())
+        return usage_error("$head\n\n  tip: a similar argument exists: '--$found'\n\nUsage: $usage")
+    }
+    if command == "" {
+        for word in later {
+            if is_command(word) && word != "help" {
+                let target: str = if word == "log" { "add" } else { word.clone() }
+                if similar(name, long_names(target)) is .Some(found) {
+                    return with_usage("$head\n\n  tip: '$word --$found' exists", "")
+                }
+            }
+        }
+    }
+    let body: str = if takes_positional(command) {
+        "$head\n\n  tip: to pass '--$name' as a value, use '-- --$name'"
+    } else {
+        head.clone()
+    }
+    if seen.order.is_empty() && seen.positionals.is_empty() {
+        with_usage(body, command)
+    } else {
+        usage_error("$body\n\nUsage: ${listed_usage(command, seen.order, !seen.positionals.is_empty())}")
+    }
+}
+
+priv fn missing_value(opt: Opt) -> AppError {
+    usage_error("a value is required for '--${opt.name} <${opt.value}>' but none was supplied${possible(opt)}")
+}
+
+priv fn bad_value(value: str, flag: str, why: str) -> AppError {
+    usage_error("invalid value '$value' for '$flag'$why")
+}
+
+priv fn int_value(value: str, flag: str, min: i64, max: i64) -> i64 fails { AppError } {
+    let n: i64 = try {
+        std.num.parse_i64(value)?
+    } catch {
+        std.Malformed { .. } => fail bad_value(value, flag, if value.is_empty() { ": cannot parse integer from empty string" } else { ": invalid digit found in string" }),
+        std.Overflow => fail bad_value(value, flag, ": number too large to fit in target type"),
+    }
+    if n < min || n > max {
+        fail bad_value(value, flag, ": $n is not in $min..=$max")
+    }
+    n
+}
+
+priv fn bind_value(value: str) -> std.sys.SocketAddr fails { AppError } {
+    try {
+        std.sys.SocketAddr.parse(value)?
+    } catch {
+        std.Malformed { .. } => fail bad_value(value, "--bind <ADDR>", ": invalid socket address syntax"),
+    }
+}
+
+/// Rejects a value as soon as it is read, so errors come in argument order.
+priv fn validate(opt: Opt, value: str) fails { AppError } {
+    if !opt.choices.is_empty() {
+        for choice in opt.choices.split(", ") {
+            if choice == value {
+                return
+            }
+        }
+        let why = possible(opt)
+        why.push(value_tip(value, opt.choices))
+        fail bad_value(value, "--${opt.name} <${opt.value}>", why)
+    }
+    if opt.name == "exit" {
+        let _ = int_value(value, "--exit <N>", -2_147_483_648, 2_147_483_647)?
+    } else if opt.name == "limit" {
+        if value.starts_with("-") {
+            fail bad_value(value, "--limit <LIMIT>", ": invalid digit found in string")
+        }
+        let _ = int_value(value, "--limit <LIMIT>", 0, std.i64.MAX)?
+    } else if opt.name == "bind" {
+        let _ = bind_value(value)?
+    }
+}
+
+priv struct Seen {
+    values: Map<str, Vec<str>>
+    /// Flags given after the subcommand, in order, for usage lines.
+    order: Vec<str> = []
+    positionals: Vec<str>
+}
+
+priv fn Seen.one(s: Seen, name: str) -> Option<str> {
+    match s.values.get_view(name) {
+        .Some(v) => .Some(v[0].clone()),
+        .None => .None,
+    }
+}
+
+priv fn Seen.all(s: Seen, name: str) -> Vec<str> {
+    if s.values.get_view(name) is .Some(values) {
+        return values.to_owned()
+    }
+    []
+}
+
+priv fn Seen.flag(s: Seen, name: str) -> bool {
+    s.values.contains(name)
+}
+
+priv fn is_command(name: str) -> bool {
+    for known in ["add", "log", "list", "resolve", "schema", "doctor", "mcp", "help"] {
+        if name == known {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_args(seen: Seen) -> AddArgs fails { AppError } {
+    let exit: Option<i32> = if seen.one("exit") is .Some(v) {
+        Option<i32>.Some(int_value(v, "--exit <N>", -2_147_483_648, 2_147_483_647)?.to_i32())
+    } else {
+        Option<i32>.None
+    }
+    AddArgs {
+        text: if seen.positionals.is_empty() { .None } else { .Some(seen.positionals[0].clone()) },
+        agent: seen.one("agent"),
+        tags: seen.all("tag"),
+        severity: parse_severity(seen.one("severity") ?? "minor") ?? .Minor,
+        cmd: seen.one("cmd"),
+        exit_code: exit,
+        stderr_file: seen.one("stderr-file"),
+        evidence: seen.one("evidence"),
+        dry_run: seen.flag("dry-run"),
+    }
+}
+
+priv fn list_args(seen: Seen) -> ListArgs fails { AppError } {
+    let status_name = seen.one("status") ?? "open"
+    let status: StatusFilter = if status_name == "resolved" {
+        .Resolved
+    } else if status_name == "all" {
+        .All
+    } else {
+        .Open
+    }
+    let format_name = seen.one("format") ?? "json"
+    let format: OutputFormat = if format_name == "md" {
+        .Md
+    } else if format_name == "table" {
+        .Table
+    } else {
+        .Json
+    }
+    let limit: u64 = if seen.one("limit") is .Some(v) {
+        int_value(v, "--limit <LIMIT>", 0, std.i64.MAX)?.to_u64()
+    } else {
+        50
+    }
+    ListArgs {
+        status: status,
+        agent: seen.one("agent"),
+        tag: seen.one("tag"),
+        severity: match seen.one("severity") {
+            .Some(v) => parse_severity(v),
+            .None => .None,
+        },
+        since: seen.one("since"),
+        limit: limit,
+        format: format,
+    }
+}
+
+priv fn build(command: str, seen: Seen) -> Command fails { AppError } {
+    if command == "add" {
+        Command.Add(add_args(seen)?)
+    } else if command == "list" {
+        Command.List(list_args(seen)?)
+    } else if command == "resolve" {
+        if seen.positionals.is_empty() {
+            let usage = listed_usage("resolve", seen.order, false)
+            fail usage_error("the following required arguments were not provided:\n  <ID>...\n\nUsage: $usage")
+        }
+        Command.Resolve(ResolveArgs {
+            ids: seen.positionals.clone(),
+            note: seen.one("note"),
+            agent: seen.one("agent"),
+            dry_run: seen.flag("dry-run"),
+        })
+    } else if command == "schema" {
+        if seen.positionals.is_empty() {
+            Command.Schema(.All)
+        } else {
+            let value = seen.positionals[0].clone()
+            if value.is_empty() {
+                fail usage_error("a value is required for '[TARGET]' but none was supplied\n  [possible values: all, record, error, exit-codes]")
+            }
+            match parse_target(value) {
+                .Some(target) => Command.Schema(target),
+                .None => {
+                    let choices = "all, record, error, exit-codes"
+                    fail bad_value(value, "[TARGET]", "\n  [possible values: $choices]${value_tip(value, choices)}")
+                }
+            }
+        }
+    } else if command == "doctor" {
+        Command.Doctor
+    } else {
+        let bind: Option<std.sys.SocketAddr> = if seen.one("bind") is .Some(v) {
+            Option<std.sys.SocketAddr>.Some(bind_value(v)?)
+        } else {
+            Option<std.sys.SocketAddr>.None
+        }
+        Command.Mcp(McpArgs { http: seen.flag("http"), bind: bind, auth_token_file: seen.one("auth-token-file") })
+    }
+}
+
+/// Paths and enum values reject the empty string; free text accepts it.
+priv fn rejects_empty(opt: Opt) -> bool {
+    !opt.choices.is_empty() || opt.value == "PATH"
+}
+
+/// `help [COMMAND]`: everything after `help` is a command name, and at most one is accepted.
+priv fn help_command(words: Vec<str>) -> Parsed fails { AppError } {
+    let target: str = ""
+    for word in words {
+        if !target.is_empty() || !is_command(word) {
+            let command: str = if target == "log" { "add" } else { target.clone() }
+            fail with_usage("unrecognized subcommand '$word'", command)
+        }
+        target = word.clone()
+    }
+    .Print(help_text(target))
+}
+
+/// Parses the arguments after the program name.
+pub fn parse_cli(args: Vec<str>) -> Parsed fails { AppError } {
+    if args.is_empty() {
+        fail invalid_argument(help_text(""), FIX)
+    }
+    let command: str = ""
+    let seen = Seen { values: Map.new(), positionals: [] }
+    let literal = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if command == "help" {
+            let words: Vec<str> = []
+            for j in i - 1..args.len() {
+                words.push(args[j].clone())
+            }
+            return help_command(words)?
+        }
+        if !literal && arg == "--" {
+            literal = true
+            continue
+        }
+        if !literal && arg.starts_with("-") && arg != "-" {
+            if arg == "--help" || (arg.starts_with("-h") && !arg.starts_with("--")) {
+                return Parsed.Print(help_text(command))
+            }
+            if command == "" && (arg == "--version" || arg == "-V") {
+                return Parsed.Print("papercuts $VERSION\n")
+            }
+            if !arg.starts_with("--") {
+                let first = std.text.decode_char(arg, 1)
+                fail unexpected(arg[0..1 + first.len].clone(), command)
+            }
+            let eq: u64 = 0
+            while eq < arg.len() && arg.byte(eq) != '=' {
+                eq += 1
+            }
+            let name: str = arg[2..eq].clone()
+            let inline: Option<str> = if eq < arg.len() { .Some(arg[eq + 1..arg.len()].clone()) } else { .None }
+            let specs = options(command)
+            if !long_names(command).contains(name) {
+                fail unknown_flag(name, command, seen, args)
+            }
+            if name == "help" || name == "version" {
+                if inline is .Some(v) {
+                    fail usage_error("unexpected value '$v' for '--$name' found; no more were expected\n\nUsage: ${listed_usage(command, [name.clone()], false)}")
+                }
+            }
+            let found = false
+            for opt in specs {
+                if opt.name != name {
+                    continue
+                }
+                found = true
+                let value: str = if opt.value.is_empty() {
+                    if inline is .Some(v) {
+                        fail usage_error("unexpected value '$v' for '--$name' found; no more were expected\n\nUsage: ${listed_usage(command, [name.clone()], false)}")
+                    }
+                    "true"
+                } else if inline is .Some(v) {
+                    v.clone()
+                } else {
+                    if i >= args.len() || (args[i] == "--" && !opt.hyphen) {
+                        fail missing_value(opt)
+                    }
+                    let next = args[i].clone()
+                    if !opt.hyphen && next.starts_with("-") && next != "-" {
+                        for j in 0..specs.len() {
+                            if next == "--${specs[j].name}" {
+                                fail missing_value(opt)
+                            }
+                        }
+                        if next.starts_with("--") {
+                            fail unknown_flag(next[2..next.len()].clone(), command, seen, args)
+                        }
+                        fail unexpected(next[0..1 + std.text.decode_char(next, 1).len].clone(), command)
+                    }
+                    i += 1
+                    next
+                }
+                if !opt.repeat && seen.values.contains(name) {
+                    let shown: str = if opt.value.is_empty() { "--$name" } else { "--$name <${opt.value}>" }
+                    fail with_usage("the argument '$shown' cannot be used multiple times", command)
+                }
+                if value.is_empty() && !opt.value.is_empty() && rejects_empty(opt) {
+                    fail missing_value(opt)
+                }
+                validate(opt, value)?
+                let all = seen.all(name)
+                all.push(value)
+                seen.values.insert(name.clone(), move all)
+                if command != "" && !seen.order.contains(name) {
+                    seen.order.push(name.clone())
+                }
+                break
+            }
+            if !found {
+                fail unexpected("--$name", command)
+            }
+            continue
+        }
+        if command == "" {
+            if !is_command(arg) {
+                fail unknown_command(arg)
+            }
+            if literal {
+                fail with_usage("unexpected argument '$arg' found\n\n  tip: subcommand '$arg' exists; to use it, remove the '--' before it", "")
+            }
+            command = if arg == "log" { "add" } else { arg }
+            continue
+        }
+        let room = command == "resolve" || (takes_positional(command) && seen.positionals.is_empty())
+        if !room {
+            fail unexpected(arg, command)
+        }
+        seen.positionals.push(arg)
+    }
+    if command == "" {
+        fail with_usage(
+            "'papercuts' requires a subcommand but one was not provided\n  [subcommands: add, log, list, resolve, schema, doctor, mcp, help]",
+            "",
+        )
+    }
+    if command == "help" {
+        return Parsed.Print(help_text(""))
+    }
+    Parsed.Run(Cli { file: seen.one("file"), pretty: seen.flag("pretty"), command: build(command, seen)? })
+}

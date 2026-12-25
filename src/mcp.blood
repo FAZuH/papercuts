@@ -1,0 +1,560 @@
+namespace papercuts
+
+// JSON-RPC over stdio. The HTTP transport in `http.blood` shares `handle`.
+
+const INSTRUCTIONS: str = "File friction with papercuts_add, review with papercuts_list, close with papercuts_resolve. The full contract is in papercuts_schema and at papercuts://schema."
+
+const TOOLS: str = r##"[
+    {
+        "name": "papercuts_add",
+        "description": "File a papercut (friction log entry) in the global store. Returns the stored record; duplicate-safe.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "description": "What went wrong and what would have prevented it." },
+                "agent": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "severity": { "type": "string", "enum": ["minor", "major", "blocker"], "default": "minor" },
+                "cmd": { "type": "string", "description": "Command that failed (evidence)." },
+                "exit": { "type": "integer", "description": "Evidence exit status." },
+                "stderr_file": { "type": "string", "description": "Path to a regular UTF-8 stderr file used as evidence." },
+                "evidence": { "type": "string", "description": "Additional evidence note." },
+                "dry_run": { "type": "boolean", "default": false }
+            },
+            "required": ["text"],
+            "additionalProperties": false
+        }
+    },
+    {
+        "name": "papercuts_list",
+        "description": "List papercuts from the global store, severity-first then newest. Defaults to open only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "enum": ["open", "resolved", "all"], "default": "open" },
+                "agent": { "type": "string" },
+                "tag": { "type": "string" },
+                "severity": { "type": "string", "enum": ["minor", "major", "blocker"] },
+                "since": { "type": "string", "description": "Full RFC3339 timestamp, Nd, or Nh." },
+                "limit": { "type": "integer", "minimum": 0, "default": 50 },
+                "format": { "type": "string", "enum": ["json", "md", "table"], "default": "json" }
+            },
+            "additionalProperties": false
+        }
+    },
+    {
+        "name": "papercuts_resolve",
+        "description": "Mark one or more papercuts resolved (full IDs or unique hex prefixes, optional pc_ prefix). Atomic for batches.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "note": { "type": "string" },
+                "agent": { "type": "string" },
+                "dry_run": { "type": "boolean", "default": false }
+            },
+            "required": ["ids"],
+            "additionalProperties": false
+        }
+    },
+    {
+        "name": "papercuts_doctor",
+        "description": "Validate the log file (diagnose-only). structuredContent carries healthy, findings, checked_lines.",
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    {
+        "name": "papercuts_schema",
+        "description": "Print the machine contract slice for self-orientation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "enum": ["all", "record", "error", "exit-codes"], "default": "all" }
+            },
+            "additionalProperties": false
+        }
+    }
+]"##
+
+const RESOURCES: str = r##"[
+    {
+        "uri": "papercuts://schema",
+        "name": "papercuts contract",
+        "description": "Machine contract: commands, flags, env vars, records, errors, exit codes.",
+        "mimeType": "application/json"
+    },
+    {
+        "uri": "papercuts://log",
+        "name": "papercuts log",
+        "description": "Raw append-only JSONL log for the resolved store file (empty until the first add).",
+        "mimeType": "application/x-ndjson"
+    }
+]"##
+
+/// A request the protocol layer rejects with `-32602`.
+pub struct BadParams {
+    message: str
+}
+
+priv fn bad(message: str) -> BadParams {
+    BadParams { message: message.clone() }
+}
+
+priv fn ok(move id: J, move result: J) -> J {
+    .Obj([m("id", move id), m("jsonrpc", js("2.0")), m("result", move result)])
+}
+
+priv fn rpc_error(move id: J, code: i64, message: str) -> J {
+    .Obj([
+        m("id", move id),
+        m("jsonrpc", js("2.0")),
+        m("error", .Obj([m("code", ji(code)), m("message", js(message))])),
+    ])
+}
+
+priv fn content(text: str) -> J {
+    .Arr([.Obj([m("type", js("text")), m("text", js(text))])])
+}
+
+priv fn tool_success(move id: J, move structured: J, text: str) -> J {
+    ok(
+        move id,
+        .Obj([m("content", content(text)), m("structuredContent", move structured), m("isError", .Flag(false))]),
+    )
+}
+
+priv fn tool_failure(move id: J, error: AppError) -> J {
+    let text = render(error_envelope(error), false)
+    ok(move id, .Obj([m("content", content(text)), m("isError", .Flag(true))]))
+}
+
+priv fn envelope_text(data: J, meta: Meta) -> str {
+    render(success_envelope(data.clone(), meta), false)
+}
+
+priv fn str_arg(args: std.json.Value, key: str) -> Option<str> fails { BadParams } {
+    if args.get_view(key) is .Some(v) && !v.is_null() {
+        match v.as_str() {
+            .Some(s) => return Option<str>.Some(s),
+            .None => fail bad("argument $key must be a string"),
+        }
+    }
+    Option<str>.None
+}
+
+priv fn bool_arg(args: std.json.Value, key: str) -> bool fails { BadParams } {
+    if args.get_view(key) is .Some(v) && !v.is_null() {
+        match v.as_bool() {
+            .Some(b) => return b,
+            .None => fail bad("argument $key must be a boolean"),
+        }
+    }
+    false
+}
+
+priv fn is_integer_text(v: std.json.Value) -> bool {
+    let text = v.encode()
+    v.is_number() && !text.contains(".") && !text.contains("e") && !text.contains("E")
+}
+
+priv fn i64_arg(args: std.json.Value, key: str) -> Option<i64> fails { BadParams } {
+    if args.get_view(key) is .Some(v) && !v.is_null() {
+        if is_integer_text(v) && v.as_i64() is .Some(n) {
+            return Option<i64>.Some(n)
+        }
+        fail bad("argument $key must be an integer")
+    }
+    Option<i64>.None
+}
+
+priv fn u64_arg(args: std.json.Value, key: str) -> Option<u64> fails { BadParams } {
+    if args.get_view(key) is .Some(v) && !v.is_null() {
+        if is_integer_text(v) && v.as_u64() is .Some(n) {
+            return Option<u64>.Some(n)
+        }
+        fail bad("argument $key must be a non-negative integer")
+    }
+    Option<u64>.None
+}
+
+priv fn strings_arg(args: std.json.Value, key: str) -> Option<Vec<str>> fails { BadParams } {
+    if args.get_view(key) is .Some(v) && !v.is_null() {
+        if !v.is_array() {
+            fail bad("argument $key must be an array of strings")
+        }
+        let out: Vec<str> = []
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) {
+                match item.as_str() {
+                    .Some(s) => out.push(s),
+                    .None => fail bad("argument $key must be an array of strings"),
+                }
+            }
+        }
+        return Option<Vec<str>>.Some(out)
+    }
+    Option<Vec<str>>.None
+}
+
+priv fn severity_arg(value: str) -> Severity fails { BadParams } {
+    match parse_severity(value) {
+        .Some(s) => s,
+        .None => fail bad("unknown severity '$value'"),
+    }
+}
+
+priv fn build_add_args(args: std.json.Value) -> AddArgs fails { BadParams } {
+    let text = str_arg(args, "text")? ?? ""
+    if text.is_empty() {
+        fail bad("argument text is required and must be a non-empty string")
+    }
+    let severity: Severity = match str_arg(args, "severity")? {
+        .Some(v) => severity_arg(v)?,
+        .None => .Minor,
+    }
+    let agent = str_arg(args, "agent")?
+    let tags: Vec<str> = strings_arg(args, "tags")? ?? []
+    let cmd = str_arg(args, "cmd")?
+    let exit: Option<i32> = if i64_arg(args, "exit")? is .Some(n) {
+        if n < -2_147_483_648 || n > 2_147_483_647 {
+            fail bad("argument exit is out of range")
+        }
+        Option<i32>.Some(n.to_i32())
+    } else {
+        Option<i32>.None
+    }
+    AddArgs {
+        text: .Some(text),
+        agent: agent,
+        tags: tags,
+        severity: severity,
+        cmd: cmd,
+        exit_code: exit,
+        stderr_file: str_arg(args, "stderr_file")?,
+        evidence: str_arg(args, "evidence")?,
+        dry_run: bool_arg(args, "dry_run")?,
+    }
+}
+
+priv fn build_list_args(args: std.json.Value) -> ListArgs fails { BadParams } {
+    let status_name = str_arg(args, "status")? ?? "open"
+    let status: StatusFilter = if status_name == "open" {
+        .Open
+    } else if status_name == "resolved" {
+        .Resolved
+    } else if status_name == "all" {
+        .All
+    } else {
+        fail bad("unknown status '$status_name'")
+    }
+    let severity: Option<Severity> = match str_arg(args, "severity")? {
+        .Some(v) => .Some(severity_arg(v)?),
+        .None => .None,
+    }
+    let format_name = str_arg(args, "format")? ?? "json"
+    let format: OutputFormat = if format_name == "json" {
+        .Json
+    } else if format_name == "md" {
+        .Md
+    } else if format_name == "table" {
+        .Table
+    } else {
+        fail bad("unknown format '$format_name'")
+    }
+    let limit: u64 = u64_arg(args, "limit")? ?? 50
+    ListArgs {
+        status: status,
+        agent: str_arg(args, "agent")?,
+        tag: str_arg(args, "tag")?,
+        severity: severity,
+        since: str_arg(args, "since")?,
+        limit: limit,
+        format: format,
+    }
+}
+
+priv fn build_resolve_args(args: std.json.Value) -> ResolveArgs fails { BadParams } {
+    let ids: Vec<str> = strings_arg(args, "ids")? ?? []
+    if ids.is_empty() {
+        fail bad("argument ids is required and must be a non-empty array of strings")
+    }
+    ResolveArgs {
+        ids: ids,
+        note: str_arg(args, "note")?,
+        agent: str_arg(args, "agent")?,
+        dry_run: bool_arg(args, "dry_run")?,
+    }
+}
+
+/// A tool's structured content and its text content.
+priv struct ToolOutput {
+    structured: J
+    text: str
+}
+
+priv fn reply_output(reply: Reply) -> ToolOutput {
+    ToolOutput { structured: reply.data.clone(), text: envelope_text(reply.data, reply.meta) }
+}
+
+priv fn run_tool(name: str, args: std.json.Value, file: Option<str>) -> ToolOutput
+    needs { Io, std.sys.FsSys, std.sys.Process } fails { AppError, BadParams }
+{
+    if name == "papercuts_add" {
+        let add = build_add_args(args)?
+        let now = effective_now()?
+        reply_output(run_add(add, file, now)?)
+    } else if name == "papercuts_list" {
+        let list = build_list_args(args)?
+        let now = effective_now()?
+        let listing = run_list(list, file, now)?
+        let data = listing_json(listing)
+        let text: str = match list.format {
+            .Json => envelope_text(data, listing.meta),
+            .Md => render_markdown(listing),
+            .Table => render_table(listing, now),
+        }
+        ToolOutput { structured: move data, text: text }
+    } else if name == "papercuts_resolve" {
+        let resolve = build_resolve_args(args)?
+        let now = effective_now()?
+        reply_output(run_resolve(resolve, file, now)?)
+    } else if name == "papercuts_doctor" {
+        reply_output(run_doctor(file)?.reply)
+    } else if name == "papercuts_schema" {
+        let wanted = str_arg(args, "target")? ?? "all"
+        let target: SchemaTarget = match parse_target(wanted) {
+            .Some(t) => t,
+            .None => fail bad("unknown schema target '$wanted'"),
+        }
+        let data = contract_json(target)
+        ToolOutput { structured: data.clone(), text: envelope_text(data, Meta {}) }
+    } else {
+        fail bad("unknown tool '$name'")
+    }
+}
+
+priv fn parse_value(text: str) -> Option<std.json.Value> {
+    parse_line(std.bytes.of_str(text).view_of())
+}
+
+/// The member, or `{}` when absent.
+priv fn member_or_empty(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) {
+        return found.to_owned()
+    }
+    parse_value("{}") ?? std.json.Value.Null
+}
+
+priv fn member_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn tools_call(move id: J, params: std.json.Value, file: Option<str>) -> J
+    needs { Io, std.sys.FsSys, std.sys.Process }
+{
+    let name: str = match member_str(params, "name") {
+        .Some(n) => n,
+        .None => return rpc_error(move id, -32602, "params.name must be a string"),
+    }
+    let arguments = member_or_empty(params, "arguments")
+    if !arguments.is_object() {
+        return rpc_error(move id, -32602, "params.arguments must be an object")
+    }
+    try {
+        let output = run_tool(name, arguments, file)?
+        tool_success(id.clone(), output.structured.clone(), output.text)
+    } catch {
+        BadParams { message } => rpc_error(id.clone(), -32602, message),
+        e => tool_failure(id.clone(), e),
+    }
+}
+
+priv fn read_resource_log(file: Option<str>) -> str
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { AppError, BadParams }
+{
+    let resolved = discover(file)?
+    let fd: std.os.Fd = try {
+        std.os.open(resolved.path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT && !resolved.explicit {
+                return ""
+            }
+            fail bad(errno_text(code))
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    try {
+        read_to_end(fd, std.u64.MAX - 65_536, mut bytes)?
+    } catch {
+        std.os.Errno { code } => fail bad(errno_text(code)),
+    }
+    try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => fail bad("stream did not contain valid UTF-8"),
+    }
+}
+
+priv fn resource_content(uri: str, mime: str, text: str) -> J {
+    .Obj([m("contents", .Arr([.Obj([m("uri", js(uri)), m("mimeType", js(mime)), m("text", js(text))])]))])
+}
+
+priv fn resources_read(move id: J, params: std.json.Value, file: Option<str>) -> J needs { Io, std.sys.FsSys } {
+    let uri: str = match member_str(params, "uri") {
+        .Some(u) => u,
+        .None => return rpc_error(move id, -32602, "params.uri must be a string"),
+    }
+    if uri == "papercuts://schema" {
+        let text = render(contract_json(.All), false)
+        return ok(move id, resource_content(uri, "application/json", text))
+    }
+    if uri != "papercuts://log" {
+        return rpc_error(move id, -32602, "unknown resource '$uri'")
+    }
+    // Store problems are internal errors here, not bad parameters.
+    try {
+        let text = read_resource_log(file)?
+        ok(id.clone(), resource_content(uri, "application/x-ndjson", text))
+    } catch {
+        BadParams { message } => rpc_error(id.clone(), -32603, message),
+        e => rpc_error(id.clone(), -32603, e.message),
+    }
+}
+
+priv fn initialize_result(params: std.json.Value) -> J {
+    let wanted = member_str(params, "protocolVersion") ?? ""
+    let version: str = "2025-06-18"
+    for supported in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+        if wanted == supported {
+            version = supported.clone()
+        }
+    }
+    .Obj([
+        m("protocolVersion", js(version)),
+        m("capabilities", .Obj([
+            m("tools", .Obj([m("listChanged", .Flag(false))])),
+            m("resources", .Obj([m("subscribe", .Flag(false)), m("listChanged", .Flag(false))])),
+        ])),
+        m("serverInfo", .Obj([m("name", js("papercuts")), m("version", js(VERSION))])),
+        m("instructions", js(INSTRUCTIONS)),
+    ])
+}
+
+priv fn dispatch(request: std.json.Value, file: Option<str>) -> Option<J> needs { Io, std.sys.FsSys, std.sys.Process } {
+    let has_id = false
+    let id: J = .Null
+    if request.get_view("id") is .Some(v) {
+        has_id = true
+        id = from_value(v)
+    }
+    let method: str = match member_str(request, "method") {
+        .Some(name) => name,
+        .None => return Option<J>.Some(rpc_error(move id, -32600, "Invalid Request: missing method")),
+    }
+    let params = member_or_empty(request, "params")
+    let response: J = if method == "initialize" {
+        ok(move id, initialize_result(params))
+    } else if method == "ping" || method == "logging/setLevel" {
+        ok(move id, empty_obj())
+    } else if method == "tools/list" {
+        ok(move id, .Obj([m("tools", literal(TOOLS))]))
+    } else if method == "tools/call" {
+        tools_call(move id, params, file)
+    } else if method == "resources/list" {
+        ok(move id, .Obj([m("resources", literal(RESOURCES))]))
+    } else if method == "resources/read" {
+        resources_read(move id, params, file)
+    } else if method == "prompts/list" {
+        ok(move id, .Obj([m("prompts", .Arr([]))]))
+    } else if method.starts_with("notifications/") || !has_id {
+        return Option<J>.None
+    } else {
+        rpc_error(move id, -32601, "Method not found")
+    }
+    Option<J>.Some(response)
+}
+
+/// The response line for one request, or `None` when the message needs no answer.
+pub fn handle(line: str, file: Option<str>) -> Option<str> needs { Io, std.sys.FsSys, std.sys.Process } {
+    let response: Option<J> = match parse_value(line) {
+        .Some(request) => dispatch(request, file),
+        .None => .Some(rpc_error(.Null, -32700, "Parse error")),
+    }
+    match response {
+        .Some(value) => .Some(render(sorted(value), false)),
+        .None => .None,
+    }
+}
+
+priv fn serve_line(raw: [u8], file: Option<str>) needs { Io, std.sys.FsSys, std.sys.Process } fails { AppError } {
+    let line: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail app_error(
+            "io_error",
+            "I/O error for stdin: stream did not contain valid UTF-8",
+            "Check that the path exists and its filesystem is available, then retry.",
+        ),
+    }
+    if is_blank(line) {
+        return
+    }
+    if handle(line, file) is .Some(response) {
+        let out: str = response.clone()
+        out.push("\n")
+        write_stdout(out)?
+    }
+}
+
+priv fn run_stdio(file: Option<str>) needs { Io, std.sys.FsSys, std.sys.Process } fails { AppError } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let count: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail from_errno(io_code(std.sys.IoError { kind: kind, path: "" }), "stdin"),
+        }
+        let scan = pending.len()
+        pending.push_bytes(chunk.view_of())
+        let start: u64 = 0
+        for i in scan..pending.len() {
+            if pending.byte(i) == '\n' {
+                let end: u64 = if i > start && pending.byte(i - 1) == '\r' { i - 1 } else { i }
+                serve_line(pending.view_range(start, end), file)?
+                start = i + 1
+            }
+        }
+        if start > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(pending.view_range(start, pending.len()))
+            pending = rest
+        }
+        if count == 0 {
+            if !pending.is_empty() {
+                serve_line(pending.view_of(), file)?
+            }
+            return
+        }
+    }
+}
+
+pub fn run_mcp(file: Option<str>, args: McpArgs)
+    needs { Io, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Poll } fails { AppError }
+{
+    if !args.http {
+        if args.bind.is_some() || args.auth_token_file.is_some() {
+            fail config_error(
+                "--bind and --auth-token-file require --http",
+                "Pass --http with those flags, or remove them to use stdio.",
+            )
+        }
+        run_stdio(file)?
+        return
+    }
+    run_http(file, args)?
+}

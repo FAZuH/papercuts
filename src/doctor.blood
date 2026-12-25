@@ -1,0 +1,178 @@
+namespace papercuts
+
+pub struct Finding {
+    line: u64
+    kind: str
+    message: str
+}
+
+pub struct Diagnosis {
+    findings: Vec<Finding>
+    checked_lines: u64
+}
+
+priv fn finding(line: u64, kind: str, message: str) -> Finding {
+    Finding { line: line, kind: kind.clone(), message: message.clone() }
+}
+
+priv struct PendingResolve {
+    line: u64
+    id: str
+}
+
+pub fn inspect(bytes: [u8]) -> Diagnosis {
+    let findings: Vec<Finding> = []
+    let cuts: Map<str, str> = Map.new()
+    let resolves: Vec<PendingResolve> = []
+    let checked: u64 = 0
+    let torn = bytes.len() > 0 && bytes[bytes.len() - 1] != '\n'
+    let start: u64 = 0
+    let line: u64 = 0
+    while start <= bytes.len() {
+        let stop = start
+        while stop < bytes.len() && bytes[stop] != '\n' {
+            stop += 1
+        }
+        let raw = bytes[start..stop]
+        let last = stop >= bytes.len()
+        start = stop + 1
+        line += 1
+        if raw.len() == 0 && last {
+            continue
+        }
+        checked += 1
+        if torn && last {
+            findings.push(finding(line, "torn_line", "final physical line is not newline-terminated"))
+            continue
+        }
+        let text: str = std.text.from_utf8_lossy(raw)
+        if text.starts_with("<<<<<<< ") || text.starts_with(">>>>>>> ") {
+            findings.push(finding(line, "conflict_marker", "complete git conflict-marker line found"))
+            continue
+        }
+        let value: std.json.Value = match parse_line(raw) {
+            .Some(v) => v,
+            .None => {
+                findings.push(finding(line, "malformed", "line is not valid JSON"))
+                continue
+            }
+        }
+        match line_kind(value) {
+            .Some(kind) if kind == "cut" => {
+                try {
+                    let cut = decode_cut(value)?
+                    if parse_ts(cut.ts).is_none() {
+                        findings.push(finding(line, "malformed", "cut ts is not a full RFC3339 timestamp"))
+                    } else {
+                        let expected = compute_id(cut.ts, cut.agent, cut.text, cut.severity, cut.tags)
+                        if cut.id != expected {
+                            findings.push(finding(line, "id_conflict", "cut ID ${cut.id} does not recompute to $expected"))
+                        }
+                        match cuts.get_view(cut.id) {
+                            .Some(first) => {
+                                if first == text {
+                                    findings.push(finding(line, "duplicate_cut", "byte-identical duplicate cut ${cut.id}"))
+                                } else {
+                                    findings.push(finding(line, "id_conflict", "cut ${cut.id} has a different payload than its first occurrence"))
+                                }
+                            }
+                            .None => cuts.insert(cut.id.clone(), text.clone()),
+                        }
+                    }
+                } catch {
+                    BadRecord { reason } => findings.push(finding(line, "malformed", "invalid cut record: $reason")),
+                }
+            }
+            .Some(kind) if kind == "resolve" => {
+                try {
+                    let resolve = decode_resolve(value)?
+                    if parse_ts(resolve.ts).is_none() {
+                        findings.push(finding(line, "malformed", "resolve ts is not a full RFC3339 timestamp"))
+                    } else {
+                        resolves.push(PendingResolve { line: line, id: resolve.id.clone() })
+                    }
+                } catch {
+                    BadRecord { reason } => findings.push(finding(line, "malformed", "invalid resolve record: $reason")),
+                }
+            }
+            .Some(kind) => findings.push(finding(line, "unknown_kind", "unknown event kind '$kind'")),
+            .None => findings.push(finding(line, "unknown_kind", "event has no string kind field")),
+        }
+    }
+    for pending in resolves {
+        if !cuts.contains(pending.id) {
+            findings.push(finding(pending.line, "orphan_resolve", "resolve references unknown cut ${pending.id}"))
+        }
+    }
+    Diagnosis { findings: findings, checked_lines: checked }
+}
+
+priv fn is_git_ignored(repo: str, path: str) -> bool needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.Command {
+            program: "git",
+            args: ["-C", repo.clone(), "check-ignore", "-q", "--", path.clone()],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 0,
+        }
+        let done = std.sys.run_bytes(cmd, 4096)?
+        done.status == std.sys.Exit.Code(0)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub struct DoctorReply {
+    healthy: bool
+    reply: Reply
+}
+
+pub fn run_doctor(file: Option<str>) -> DoctorReply needs { Io, std.sys.FsSys, std.sys.Process } fails { AppError } {
+    let resolved = discover(file)?
+    let warnings: Vec<str> = []
+    let diagnosis = Diagnosis { findings: [], checked_lines: 0 }
+    let existed = true
+    try {
+        let fd = open_shared(resolved.path)?
+        defer std.os.close_quiet(move fd)
+        let bytes = read_log(fd, resolved.path)?
+        diagnosis = inspect(bytes.view_of())
+    } catch {
+        e => {
+            if e.code != "not_found" {
+                fail e
+            }
+            existed = false
+        }
+    }
+    if !existed {
+        if resolved.explicit {
+            fail not_found(
+                "papercuts file not found: ${resolved.path}",
+                "Pass an existing --file PATH or omit --file to inspect discovered state.",
+            )
+        }
+        warnings.push("no papercuts file yet; healthy empty state")
+    }
+    if existed && resolved.repo is .Some(repo) && resolved.path.starts_with("$repo/") && is_git_ignored(repo, resolved.path) {
+        diagnosis.findings.push(finding(0, "gitignored", "papercuts file is gitignored; papercuts will not appear in diffs"))
+    }
+    let findings: Vec<J> = []
+    for f in diagnosis.findings {
+        findings.push(.Obj([m("line", jn(f.line)), m("kind", js(f.kind)), m("message", js(f.message))]))
+    }
+    let healthy = diagnosis.findings.is_empty()
+    DoctorReply {
+        healthy: healthy,
+        reply: Reply {
+            data: .Obj([
+                m("healthy", .Flag(healthy)),
+                m("findings", .Arr(findings)),
+                m("checked_lines", jn(diagnosis.checked_lines)),
+            ]),
+            meta: Meta { file: .Some(resolved.path.clone()), warnings: warnings },
+        },
+    }
+}

@@ -2,7 +2,7 @@
 
 # Development helper script
 # Usage: ./dev.sh [command1] [command2] ...
-#   commands: format | lint | test | docs | demo | all | help
+#   commands: lint | test | docs | all | help
 #   plus any commands provided by modules (scripts/dev-*.sh, dev/*.sh, dev-*.sh)
 #   Multiple commands can be specified and will execute left to right
 
@@ -53,26 +53,21 @@ dev_desc() {
 
 # --- Core commands ---
 
-cmd_format() {
-    inf "Formatting code..."
-    cargo +nightly fmt --all
-    scs "Formatting completed"
-}
-dev_desc format "Format code with \"cargo +nightly fmt --all\""
-
 cmd_lint() {
-    inf "Linting code..."
-    cargo clippy --workspace --all-targets --all-features --no-deps --fix --allow-dirty
+    inf "Checking and linting..."
+    blood check
+    blood lint
     scs "Linting completed"
 }
-dev_desc lint "Run linter with \"cargo clippy --workspace --all-targets --all-features --fix --allow-dirty\""
+dev_desc lint "Run \"blood check\" and \"blood lint\""
 
 cmd_test() {
     inf "Running tests..."
-    cargo test --workspace --all-targets --all-features --no-fail-fast
+    blood build
+    blood test --release
     scs "Tests completed"
 }
-dev_desc test "Run tests with \"cargo test --workspace --all-targets --all-features\""
+dev_desc test "Run \"blood build\" and \"blood test --release\""
 
 cmd_docs() {
     inf "Compiling Mermaid diagrams..."
@@ -114,41 +109,13 @@ cmd_docs() {
 }
 dev_desc docs "Compile Mermaid diagrams to images"
 
-cmd_demo() {
-    inf "Building release binary..."
-    cargo build --release
-    scs "Release build completed"
-
-    inf "Creating wrapper script..."
-    local wrapper_dir="/tmp/tomo-demo-bin"
-    mkdir -p "$wrapper_dir"
-    cat > "$wrapper_dir/tomo" << SCRIPT
-#!/usr/bin/env bash
-exec $PWD/target/release/tomo --config-path /tmp/tomo-demo "\$@"
-SCRIPT
-    chmod +x "$wrapper_dir/tomo"
-    export PATH="$wrapper_dir:$PATH"
-    trap "rm -rf $wrapper_dir" EXIT
-    scs "Wrapper created at $wrapper_dir/tomo"
-
-    if ! command -v vhs &> /dev/null; then
-        wrn "vhs not found. Install it: https://github.com/charmbracelet/vhs"
-    fi
-
-    inf "Running demo tape..."
-    vhs scripts/demo.tape
-    scs "Demo tape completed"
-}
-dev_desc demo "Build release, alias, and run vhs demo tape"
-
 cmd_all() {
     inf "Running all tasks..."
-    cmd_format
     cmd_lint
     cmd_test
     scs "All tasks completed"
 }
-dev_desc all "Run format, lint, and test in sequence"
+dev_desc all "Run lint and test in sequence"
 
 # --- Module discovery ---
 # Source order is precedence: last-loaded wins. The synced baseline
@@ -197,13 +164,10 @@ EOF
 Multiple commands can be specified and will execute sequentially from left to right.
 
 Examples:
-  ./dev.sh format                  # Format code
-  ./dev.sh lint                    # Run linter
-  ./dev.sh test                    # Run tests
+  ./dev.sh lint                    # Check and lint
+  ./dev.sh test                    # Build and run tests
   ./dev.sh docs                    # Compile Mermaid diagrams
-  ./dev.sh demo                    # Build release, alias, and run demo tape
-  ./dev.sh format lint             # Format then lint
-  ./dev.sh all                     # Run format, lint, and test
+  ./dev.sh all                     # Run lint and test
 
 EOF
 }

@@ -1,0 +1,59 @@
+namespace papercuts
+
+// The "did you mean" rule of the command line: Jaro similarity above 0.7.
+
+pub fn jaro(a: str, b: str) -> f64 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0 || lb == 0 {
+        return if la == lb { 1.0 } else { 0.0 }
+    }
+    let longest: u64 = if la > lb { la } else { lb }
+    let window: u64 = if longest >= 4 { longest / 2 - 1 } else { 0 }
+    let used: Vec<bool> = []
+    for _ in 0..lb {
+        used.push(false)
+    }
+    let matched: Vec<u8> = []
+    for i in 0..la {
+        let from: u64 = if i > window { i - window } else { 0 }
+        let to: u64 = if i + window + 1 < lb { i + window + 1 } else { lb }
+        for j in from..to {
+            if !used[j] && a.byte(i) == b.byte(j) {
+                used[j] = true
+                matched.push(a.byte(i))
+                break
+            }
+        }
+    }
+    let count = matched.len()
+    if count == 0 {
+        return 0.0
+    }
+    let moved: u64 = 0
+    let k: u64 = 0
+    for j in 0..lb {
+        if used[j] {
+            if b.byte(j) != matched[k] {
+                moved += 1
+            }
+            k += 1
+        }
+    }
+    let n = count.to_f64()
+    (n / la.to_f64() + n / lb.to_f64() + (n - (moved / 2).to_f64()) / n) / 3.0
+}
+
+/// The most similar candidate, the later one on a tie.
+pub fn similar(value: str, candidates: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let score: f64 = 0.7
+    for candidate in candidates {
+        let found = jaro(value, candidate)
+        if found > 0.7 && found >= score {
+            score = found
+            best = .Some(candidate.clone())
+        }
+    }
+    best
+}

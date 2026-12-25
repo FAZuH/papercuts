@@ -1,0 +1,349 @@
+namespace papercuts
+
+// Instants are microseconds since the epoch: `std.time` nanoseconds cannot span the years
+// (-9999 to 9999) that log timestamps may use.
+
+pub const US_PER_MS: i64 = 1_000
+pub const US_PER_SEC: i64 = 1_000_000
+const US_PER_HOUR: i64 = 3_600 * US_PER_SEC
+const SECS_PER_DAY: i64 = 86_400
+
+const MIN_SECS: i64 = -377_705_023_201
+const MAX_SECS: i64 = 253_402_207_200
+const MIN_INSTANT: i64 = MIN_SECS * US_PER_SEC
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    (year, month, day)
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+priv struct Scanner {
+    text: str
+    at: u64 = 0
+}
+
+priv fn Scanner.peek(sc: Scanner) -> u8 {
+    if sc.at < sc.text.len() { sc.text.byte(sc.at) } else { 0 }
+}
+
+priv fn Scanner.eat(mut sc: Scanner, byte: u8) -> bool {
+    let found = sc.peek() == byte
+    if found {
+        sc.at += 1
+    }
+    found
+}
+
+priv fn Scanner.at_digit(sc: Scanner) -> bool {
+    let b = sc.peek()
+    b >= '0' && b <= '9'
+}
+
+/// Exactly `count` digits, no larger than `max`.
+priv fn Scanner.number(mut sc: Scanner, count: u64, max: i64) -> i64 fails { std.Malformed } {
+    let out: i64 = 0
+    for _ in 0..count {
+        if !sc.at_digit() {
+            fail std.Malformed { at: sc.at }
+        }
+        out = out * 10 + (sc.peek() - '0').to_i64()
+        sc.at += 1
+    }
+    if out > max {
+        fail std.Malformed { at: sc.at }
+    }
+    out
+}
+
+/// An optional `.` or `,` fraction of one to nine digits, in microseconds.
+priv fn Scanner.fraction(mut sc: Scanner) -> i64 fails { std.Malformed } {
+    if !sc.eat('.') && !sc.eat(',') {
+        return 0
+    }
+    let out: i64 = 0
+    let digits: u64 = 0
+    while sc.at_digit() {
+        digits += 1
+        if digits <= 6 {
+            out = out * 10 + (sc.peek() - '0').to_i64()
+        }
+        sc.at += 1
+    }
+    if digits == 0 || digits > 9 {
+        fail std.Malformed { at: sc.at }
+    }
+    while digits < 6 {
+        out *= 10
+        digits += 1
+    }
+    out
+}
+
+/// `YYYY-MM-DD`, `YYYYMMDD`, or either with a signed six-digit year; days since the epoch.
+priv fn Scanner.date(mut sc: Scanner) -> i64 fails { std.Malformed } {
+    let negative = sc.peek() == '-'
+    let year: i64 = if sc.eat('+') || sc.eat('-') { sc.number(6, 9_999)? } else { sc.number(4, 9_999)? }
+    if negative && year == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let signed = if negative { -year } else { year }
+    let extended = sc.eat('-')
+    let month = sc.number(2, 12)?
+    if extended && !sc.eat('-') {
+        fail std.Malformed { at: sc.at }
+    }
+    let day = sc.number(2, 31)?
+    if month == 0 || day == 0 || day > days_in_month(signed, month) {
+        fail std.Malformed { at: sc.at }
+    }
+    days_from_civil(signed, month, day)
+}
+
+/// `HH[:MM[:SS[.f]]]` or `HH[MM[SS[.f]]]`; seconds of the day and microseconds.
+priv fn Scanner.clock_time(mut sc: Scanner) -> (i64, i64) fails { std.Malformed } {
+    let hour = sc.number(2, 23)?
+    let minute: i64 = 0
+    let second: i64 = 0
+    let micros: i64 = 0
+    let extended = sc.eat(':')
+    if extended || sc.at_digit() {
+        minute = sc.number(2, 59)?
+        if (extended && sc.eat(':')) || (!extended && sc.at_digit()) {
+            second = sc.number(2, 60)?
+            micros = sc.fraction()?
+        }
+    }
+    // A leap second is read as the second before it.
+    if second == 60 {
+        second = 59
+    }
+    (hour * 3_600 + minute * 60 + second, micros)
+}
+
+/// `Z` or `±HH[[:]MM[[:]SS[.f]]]`, in seconds east of UTC.
+priv fn Scanner.offset(mut sc: Scanner) -> i64 fails { std.Malformed } {
+    if sc.eat('Z') || sc.eat('z') {
+        return 0
+    }
+    let west = sc.peek() == '-'
+    if !sc.eat('+') && !sc.eat('-') {
+        fail std.Malformed { at: sc.at }
+    }
+    let seconds = sc.number(2, 25)? * 3_600
+    let extended = sc.eat(':')
+    if extended || sc.at_digit() {
+        seconds += sc.number(2, 59)? * 60
+        if (extended && sc.eat(':')) || (!extended && sc.at_digit()) {
+            seconds += sc.number(2, 59)?
+            let _ = sc.fraction()?
+        }
+    }
+    if west { -seconds } else { seconds }
+}
+
+priv fn is_zone_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || b == '.' || b == '_' || b == '-' || b == '+' || b == '/' || b == ':'
+        if !ok {
+            return false
+        }
+    }
+    !name.is_empty()
+}
+
+/// RFC 9557 suffixes: one optional time zone, then `key=value` pairs. They are checked and ignored.
+priv fn Scanner.annotations(mut sc: Scanner) fails { std.Malformed } {
+    let first = true
+    while sc.eat('[') {
+        let critical = sc.eat('!')
+        let start = sc.at
+        while sc.at < sc.text.len() && sc.peek() != ']' {
+            sc.at += 1
+        }
+        let body: str = sc.text[start..sc.at].clone()
+        if !sc.eat(']') {
+            fail std.Malformed { at: sc.at }
+        }
+        if body.contains("=") {
+            if critical {
+                fail std.Malformed { at: start }
+            }
+        } else if !first || !is_zone_name(body) {
+            fail std.Malformed { at: start }
+        }
+        first = false
+    }
+}
+
+priv fn instant(text: str) -> i64 fails { std.Malformed } {
+    let sc = Scanner { text: text.clone() }
+    let days = sc.date()?
+    if !sc.eat('T') && !sc.eat('t') && !sc.eat(' ') {
+        fail std.Malformed { at: sc.at }
+    }
+    let (of_day, micros) = sc.clock_time()?
+    let offset = sc.offset()?
+    sc.annotations()?
+    let secs = days * SECS_PER_DAY + of_day - offset
+    if sc.at != text.len() || secs < MIN_SECS || secs > MAX_SECS {
+        fail std.Malformed { at: sc.at }
+    }
+    secs * US_PER_SEC + micros
+}
+
+/// The instant an RFC 3339 string names.
+pub fn parse_ts(s: str) -> Option<i64> {
+    try {
+        Option<i64>.Some(instant(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn push_padded(mut out: str, value: i64, width: u64) {
+    let digits: str = ""
+    digits.push_i64(value)
+    for _ in digits.len()..width {
+        out.push("0")
+    }
+    out.push(digits)
+}
+
+/// RFC 3339 UTC with exactly three fraction digits.
+pub fn format_ts(us: i64) -> str {
+    let secs = floor_div(us, US_PER_SEC)
+    let millis = (us - secs * US_PER_SEC) / US_PER_MS
+    let days = floor_div(secs, SECS_PER_DAY)
+    let of_day = secs - days * SECS_PER_DAY
+    let (year, month, day) = civil_from_days(days)
+    let out: str = ""
+    if year < 0 {
+        out.push("-")
+        push_padded(mut out, -year, 6)
+    } else {
+        push_padded(mut out, year, 4)
+    }
+    out.push("-")
+    push_padded(mut out, month, 2)
+    out.push("-")
+    push_padded(mut out, day, 2)
+    out.push("T")
+    push_padded(mut out, of_day / 3_600, 2)
+    out.push(":")
+    push_padded(mut out, of_day / 60 % 60, 2)
+    out.push(":")
+    push_padded(mut out, of_day % 60, 2)
+    out.push(".")
+    push_padded(mut out, millis, 3)
+    out.push("Z")
+    out
+}
+
+/// The wall clock, or `PAPERCUTS_NOW`, rounded to the millisecond.
+pub fn effective_now() -> i64 needs { std.sys.Env, std.sys.Clock } fails { AppError } {
+    let value: Option<str> = try {
+        std.sys.Env.var_strict("PAPERCUTS_NOW")?
+    } catch {
+        std.Malformed { .. } => fail config_error(
+            "PAPERCUTS_NOW is not valid UTF-8",
+            "Set PAPERCUTS_NOW to a full RFC3339 timestamp or unset it.",
+        ),
+    }
+    let us: i64 = match value {
+        .Some(text) if !text.is_empty() => match parse_ts(text) {
+            .Some(n) => n,
+            .None => fail config_error(
+                "PAPERCUTS_NOW must be a full RFC3339 timestamp",
+                "Set PAPERCUTS_NOW to a value like 2026-07-09T18:30:00Z or unset it.",
+            ),
+        },
+        _ => std.sys.Clock.wall().ns / 1_000,
+    }
+    floor_div(us + US_PER_MS / 2, US_PER_MS) * US_PER_MS
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    !s.is_empty()
+}
+
+pub fn parse_since(value: str, now: i64) -> i64 fails { AppError } {
+    if value.len() >= 2 {
+        let last = value.byte(value.len() - 1)
+        if (last == 'd' || last == 'h') && all_digits(value[0..value.len() - 1]) {
+            let amount: i64 = try {
+                std.num.parse_i64(value[0..value.len() - 1])?
+            } catch {
+                _ => fail invalid_argument(
+                    "invalid --since value '$value'",
+                    "Use a full RFC3339 timestamp, Nd, or Nh.",
+                ),
+            }
+            let per: i64 = if last == 'd' { 24 } else { 1 }
+            if amount > std.i64.MAX / per {
+                fail invalid_argument(
+                    "--since value '$value' is too large",
+                    "Use a smaller Nd or Nh duration.",
+                )
+            }
+            let hours = amount * per
+            // `now - hours` has to stay a representable instant.
+            if hours > (now - MIN_INSTANT) / US_PER_HOUR {
+                fail invalid_argument(
+                    "--since value '$value' is outside the supported range",
+                    "Use a smaller Nd or Nh duration.",
+                )
+            }
+            let span = hours * US_PER_HOUR
+            return now - span
+        }
+    }
+    match parse_ts(value) {
+        .Some(n) => n,
+        .None => fail invalid_argument(
+            "invalid --since value '$value'",
+            "Use a full RFC3339 timestamp such as 2026-07-09T18:30:00Z, or a relative value such as 7d or 12h.",
+        ),
+    }
+}

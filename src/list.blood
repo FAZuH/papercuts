@@ -1,0 +1,324 @@
+namespace papercuts
+
+@derive(Copy, Eq)
+pub enum StatusFilter {
+    Open
+    Resolved
+    All
+}
+
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Json
+    Md
+    Table
+}
+
+pub struct ListArgs {
+    status: StatusFilter = .Open
+    agent: Option<str> = .None
+    tag: Option<str> = .None
+    severity: Option<Severity> = .None
+    since: Option<str> = .None
+    limit: u64 = 50
+    format: OutputFormat = .Json
+}
+
+pub struct Listing {
+    items: Vec<ListItem>
+    total: u64
+    truncated: bool
+    meta: Meta
+}
+
+priv fn matches(item: ListItem, args: ListArgs, since: Option<i64>) -> bool {
+    let status_ok = match args.status {
+        .Open => !item.is_resolved(),
+        .Resolved => item.is_resolved(),
+        .All => true,
+    }
+    if !status_ok {
+        return false
+    }
+    if args.agent is .Some(agent) && item.cut.agent != agent {
+        return false
+    }
+    if args.tag is .Some(tag) && !item.cut.tags.contains(tag) {
+        return false
+    }
+    if args.severity is .Some(severity) && item.cut.severity != severity {
+        return false
+    }
+    if since is .Some(threshold) {
+        match parse_ts(item.cut.ts) {
+            .Some(at) => return at >= threshold,
+            .None => return false,
+        }
+    }
+    true
+}
+
+pub fn run_list(args: ListArgs, file: Option<str>, now: i64) -> Listing needs { Io, std.sys.FsSys } fails { AppError } {
+    let resolved = discover(file)?
+    let warnings: Vec<str> = []
+    let folded = FoldResult { items: [], warnings: [] }
+    let missing = false
+    try {
+        let fd = open_shared(resolved.path)?
+        defer std.os.close_quiet(move fd)
+        let bytes = read_log(fd, resolved.path)?
+        folded = fold_bytes(bytes.view_of())
+    } catch {
+        e => {
+            if e.code != "not_found" {
+                fail e
+            }
+            missing = true
+        }
+    }
+    if missing {
+        if resolved.explicit {
+            fail not_found(
+                "papercuts file not found: ${resolved.path}",
+                "Pass an existing --file PATH or run `papercuts add` to create the default global file.",
+            )
+        }
+        warnings.push("no papercuts file yet; papercuts add creates it")
+    }
+    for warning in folded.warnings {
+        warnings.push(warning.clone())
+    }
+    let since: Option<i64> = if args.since is .Some(value) {
+        Option<i64>.Some(parse_since(value, now)?)
+    } else {
+        Option<i64>.None
+    }
+    let items: Vec<ListItem> = []
+    let total: u64 = 0
+    for item in move folded.items {
+        if matches(item, args, since) {
+            total += 1
+            if items.len() < args.limit {
+                items.push(move item)
+            }
+        }
+    }
+    if items.is_empty() {
+        warnings.push("no papercuts matched; try --status all or broader filters")
+    }
+    let truncated = total > items.len()
+    Listing {
+        items: items,
+        total: total,
+        truncated: truncated,
+        meta: Meta { file: .Some(resolved.path.clone()), warnings: warnings },
+    }
+}
+
+pub fn listing_json(listing: Listing) -> J {
+    let items: Vec<J> = []
+    for item in listing.items {
+        items.push(item_json(item))
+    }
+    .Obj([
+        m("items", .Arr(items)),
+        m("count", jn(listing.items.len())),
+        m("total", jn(listing.total)),
+        m("truncated", .Flag(listing.truncated)),
+    ])
+}
+
+priv fn heading(severity: Severity) -> str {
+    match severity {
+        .Blocker => "Blocker",
+        .Major => "Major",
+        .Minor => "Minor",
+    }
+}
+
+pub fn render_markdown(listing: Listing) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..3 {
+        let severity: Severity = if i == 0 { .Blocker } else if i == 1 { .Major } else { .Minor }
+        let any = false
+        for item in listing.items {
+            if item.cut.severity != severity {
+                continue
+            }
+            if !any {
+                out.push_str("## ${heading(severity)}\n")
+                any = true
+            }
+            let id: str = if item.is_resolved() { "~~${item.cut.id}~~" } else { item.cut.id.clone() }
+            let tags: str = if item.cut.tags.is_empty() { "" } else { " (${std.text.join(item.cut.tags, ",")})" }
+            out.push_str("- [$id] ${item.cut.text} — ${item.cut.agent}, ${item.cut.ts}$tags\n")
+        }
+    }
+    for warning in listing.meta.warnings {
+        out.push_str("> note: $warning\n")
+    }
+    out.to_str() ?? ""
+}
+
+const AGE_MINUTE: i64 = 60
+const AGE_HOUR: i64 = 3_600
+const AGE_DAY: i64 = 86_400
+const AGE_YEAR: i64 = 31_536_000
+
+const TEXT_WIDTH_DEFAULT: u64 = 32
+const TEXT_WIDTH_MIN: u64 = 16
+const TAGS_WIDTH_MIN: u64 = 4
+const TAGS_WIDTH_MAX: u64 = 24
+const FIXED_WIDTH: u64 = 47
+const GUTTER_WIDTH: u64 = 12
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 192) != 128 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn terminal_width() -> Option<u64> needs { std.os.Libc } {
+    try {
+        let size = std.os.term_winsize(1)?
+        if size.cols > 0u16 { Option<u64>.Some(size.cols.to_u64()) } else { Option<u64>.None }
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+pub fn table_column_widths(terminal: Option<u64>, items: Vec<ListItem>) -> (u64, u64) {
+    let width: u64 = match terminal {
+        .Some(w) => w,
+        .None => return (TEXT_WIDTH_DEFAULT, TAGS_WIDTH_MAX),
+    }
+    let longest: u64 = 0
+    for item in items {
+        let n = char_count(std.text.join(item.cut.tags, ","))
+        if n > longest {
+            longest = n
+        }
+    }
+    let tags = std.num.clamp(longest, TAGS_WIDTH_MIN, TAGS_WIDTH_MAX)
+    let used = FIXED_WIDTH + GUTTER_WIDTH + tags
+    let rest: u64 = if width > used { width - used } else { 0 }
+    (std.num.max(rest, TEXT_WIDTH_MIN), tags)
+}
+
+priv fn render_age(ts: str, now: i64) -> str {
+    let at: i64 = match parse_ts(ts) {
+        .Some(n) => n,
+        .None => return "?",
+    }
+    let seconds: i64 = if now > at { (now - at) / US_PER_SEC } else { 0 }
+    if seconds < AGE_HOUR {
+        "${seconds / AGE_MINUTE}m"
+    } else if seconds < AGE_DAY {
+        "${seconds / AGE_HOUR}h"
+    } else if seconds < AGE_YEAR {
+        "${seconds / AGE_DAY}d"
+    } else {
+        "${seconds / AGE_YEAR}y"
+    }
+}
+
+priv fn fit_cell(value: str, width: u64) -> str {
+    if char_count(value) <= width {
+        return value.clone()
+    }
+    let keep = width - 1
+    let end: u64 = 0
+    let seen: u64 = 0
+    while end < value.len() {
+        if (value.byte(end) & 192) != 128 {
+            if seen == keep {
+                break
+            }
+            seen += 1
+        }
+        end += 1
+    }
+    let out: str = value[0..end].clone()
+    out.push("…")
+    out
+}
+
+/// The text with every run of whitespace collapsed to one space.
+priv fn one_line(text: str) -> str {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if std.text.is_whitespace(d.c) {
+            if start < i {
+                words.push(text[start..i].clone())
+            }
+            start = i + d.len
+        }
+        i += d.len
+    }
+    if start < text.len() {
+        words.push(text[start..text.len()].clone())
+    }
+    std.text.join(words, " ")
+}
+
+priv fn pad(mut out: std.bytes.Bytes, value: str, width: u64) {
+    out.push_str(value)
+    let n = char_count(value)
+    while n < width {
+        out.push_byte(' ')
+        n += 1
+    }
+}
+
+priv fn row(mut out: std.bytes.Bytes, cells: Vec<str>, widths: Vec<u64>) {
+    for i in 0..cells.len() {
+        if i > 0 {
+            out.push_str("  ")
+        }
+        if i < widths.len() {
+            pad(mut out, cells[i], widths[i])
+        } else {
+            out.push_str(cells[i])
+        }
+    }
+    out.push_byte('\n')
+}
+
+pub fn render_table(listing: Listing, now: i64) -> str needs { std.os.Libc } {
+    let (text_width, tags_width) = table_column_widths(terminal_width(), listing.items)
+    let widths: Vec<u64> = [15, 8, 8, 4, 12, tags_width]
+    let out = std.bytes.Bytes.new()
+    row(mut out, ["ID", "SEVERITY", "STATUS", "AGE", "AGENT", "TAGS", "TEXT"], widths)
+    for item in listing.items {
+        row(
+            mut out,
+            [
+                item.cut.id.clone(),
+                item.cut.severity.as_str().clone(),
+                if item.is_resolved() { "resolved" } else { "open" },
+                render_age(item.cut.ts, now),
+                fit_cell(item.cut.agent, 12),
+                fit_cell(std.text.join(item.cut.tags, ","), tags_width),
+                fit_cell(one_line(item.cut.text), text_width),
+            ],
+            widths,
+        )
+    }
+    if listing.items.is_empty() {
+        out.push_str("no matching papercuts\n")
+    }
+    if listing.truncated {
+        out.push_str("\n… ${listing.total - listing.items.len()} more (raise --limit)\n")
+    }
+    for warning in listing.meta.warnings {
+        out.push_str("note: $warning\n")
+    }
+    out.to_str() ?? ""
+}

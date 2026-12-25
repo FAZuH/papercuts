@@ -1,0 +1,123 @@
+namespace papercuts
+
+@derive(Copy, Eq)
+pub enum SchemaTarget {
+    All
+    Record
+    Error
+    ExitCodes
+}
+
+pub fn parse_target(value: str) -> Option<SchemaTarget> {
+    if value == "all" {
+        .Some(.All)
+    } else if value == "record" {
+        .Some(.Record)
+    } else if value == "error" {
+        .Some(.Error)
+    } else if value == "exit-codes" {
+        .Some(.ExitCodes)
+    } else {
+        .None
+    }
+}
+
+const RECORDS: str = r##"{
+    "cut": {"kind":"cut","id":"pc_<12 lowercase hex>","ts":"RFC3339 UTC milliseconds","agent":"string","text":"string <= 10000 bytes","tags":["string"],"severity":"minor|major|blocker","cwd":"absolute path","repo":"absolute path|null","evidence":"optional {cmd:string,exit:integer,stderr:string,note:string}; absent fields omitted; values best-effort redacted"},
+    "resolve": {"kind":"resolve","id":"pc_<12 lowercase hex>","ts":"RFC3339 UTC milliseconds","agent":"string","note":"string|null"},
+    "list_item": {"cut":"all cut fields","status":"open|resolved","resolution":"{ts,agent,note}|omitted"}
+}"##
+
+const CONTRACT: str = r##"{
+    "contract": 1,
+    "success_envelope": {"ok":true,"data":"command-specific object","meta":{"contract":1,"file":"absolute path where relevant","agent_source":"flag|env|detected|default where relevant","warnings":["string; omitted when empty"]}},
+    "commands": {
+        "add": {"alias":["log"],"positional":"TEXT or -; optional when stdin is piped","flags":{"--agent":"NAME","--tag":"TAG; repeatable","--severity":"minor|major|blocker; default minor","--cmd":"TEXT; optional evidence command; leading hyphens accepted","--exit":"N; optional evidence exit status","--stderr-file":"PATH; regular UTF-8 file up to 1 MiB, redacted then stored up to 4096 bytes; symlinks follow targets","--evidence":"TEXT; optional evidence note; leading hyphens accepted","--dry-run":"boolean"},"output":"{changed,record}","read_only":false,"appends":true,"destructive":false},
+        "list": {"flags":{"--status":"open|resolved|all; default open","--agent":"NAME","--tag":"TAG","--severity":"minor|major|blocker","--since":"full RFC3339|Nd|Nh","--limit":"N; default 50","--format":"json|md|table; default json"},"output":"{items,count,total,truncated}; md and table are raw output with no envelope; table widens its text column to the terminal on a TTY, fixed layout when piped","read_only":true,"appends":false,"destructive":false},
+        "resolve": {"positional":"one or more IDs; optional pc_ plus at least 4 hex digits each","flags":{"--note":"TEXT; leading hyphens accepted","--agent":"NAME","--dry-run":"boolean"},"output":{"one":"{changed,record-with-resolution}","two_or_more":"{changed,records:[...]}; IDs are canonicalized, sorted, and duplicate inputs collapse; mixed already-resolved IDs warn with a sorted count/list"},"read_only":false,"appends":true,"destructive":false},
+        "schema": {"positional":"all|record|error|exit-codes; default all","read_only":true,"appends":false,"destructive":false},
+        "doctor": {"flags":{},"output":"{healthy,findings,checked_lines}","exit_codes":{"0":"healthy","1":"findings"},"read_only":true,"appends":false,"destructive":false},
+        "mcp": {"flags":{"--http":"serve JSON-RPC over HTTP POST /mcp instead of stdio; --bind and --auth-token-file require --http","--bind":"ADDR; HTTP bind address; default 127.0.0.1:8787; requires --http","--auth-token-file":"PATH; file whose first line is the HTTP bearer token (>=16 chars); requires --http; token may instead come from PAPERCUTS_AUTH_TOKEN_FILE in HTTP mode"},"output":"JSON-RPC 2.0 over stdio, or over HTTP POST /mcp with --http (stateless; notifications get HTTP 202, other HTTP-layer failures are plain HTTP); tools papercuts_add|papercuts_list|papercuts_resolve|papercuts_doctor|papercuts_schema; resources papercuts://schema and papercuts://log","read_only":false,"appends":true,"destructive":false}
+    },
+    "global_flags": ["--file <PATH>","--pretty"],
+    "env": {
+        "PAPERCUTS_FILE":"log-file override","PAPERCUTS_DATA_DIR":"directory holding log.jsonl; overrides the system data dir",
+        "PAPERCUTS_AGENT":"agent-name fallback",
+        "PAPERCUTS_NOW":"full RFC3339 clock override",
+        "PAPERCUTS_AUTH_TOKEN_FILE":"auth-token-file path for MCP HTTP mode only; used when --auth-token-file is absent; empty is ignored"
+    },
+    "id": {"prefix":"pc_","hex_digits":12,"hash":"SHA-256 first 6 bytes","fields_in_order":["ts","agent","text","severity","sorted tags joined with comma"],"encoding":"u32 little-endian UTF-8 byte length before each field"},
+    "discovery": ["--file PATH","PAPERCUTS_FILE","PAPERCUTS_DATA_DIR/log.jsonl","<data_dir>/papercuts/log.jsonl (system data dir); missing file is a virtual empty state"],
+    "storage": {"format":"append-only JSONL","locking":"local filesystems only; 50 retries x 100ms","durability":"best effort; no fsync per append"}
+}"##
+
+priv fn literal(text: str) -> J {
+    match parse_line(std.bytes.of_str(text).view_of()) {
+        .Some(v) => from_value(v),
+        .None => .Null,
+    }
+}
+
+priv fn errors_contract() -> J {
+    let codes: Vec<str> = []
+    for entry in error_contract() {
+        codes.push(entry.code.clone())
+    }
+    .Obj([
+        m("shape", .Obj([
+            m("ok", .Flag(false)),
+            m("error", .Obj([
+                m("code", js("string")),
+                m("message", js("string")),
+                m("details", empty_obj()),
+                m("retryable", .Flag(false)),
+                m("suggested_fix", js("string")),
+            ])),
+            m("meta", .Obj([m("contract", jn(1))])),
+        ])),
+        m("codes", strings(codes)),
+    ])
+}
+
+priv fn exit_codes_contract() -> J {
+    let out: Vec<Member> = [m("0", js("success or empty result")), m("1", js("doctor findings"))]
+    for entry in error_contract() {
+        let key = "${entry.exit_code}"
+        let found = out.len()
+        for i in 0..out.len() {
+            if out[i].key == key {
+                found = i
+            }
+        }
+        // Codes shared by two errors keep the later description.
+        let member = m(key, js(entry.description))
+        if found < out.len() {
+            out[found] = move member
+        } else {
+            out.push(move member)
+        }
+    }
+    .Obj(out)
+}
+
+pub fn contract_json(target: SchemaTarget) -> J {
+    let one = m("contract", jn(1))
+    let out: J = match target {
+        .Record => .Obj([one, m("records", literal(RECORDS))]),
+        .Error => .Obj([one, m("errors", errors_contract())]),
+        .ExitCodes => .Obj([one, m("exit_codes", exit_codes_contract())]),
+        .All => {
+            let members: Vec<Member> = []
+            if literal(CONTRACT) is .Obj(all) {
+                for member in all {
+                    members.push(m(member.key, sorted(member.value)))
+                }
+            }
+            members.push(m("records", literal(RECORDS)))
+            members.push(m("errors", errors_contract()))
+            members.push(m("exit_codes", exit_codes_contract()))
+            .Obj(members)
+        }
+    }
+    sorted(out)
+}

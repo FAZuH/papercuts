@@ -23,7 +23,7 @@ Preconditions:
   `control-papercuts cli -- add "minor one" --agent verifier --severity minor`
   then two more with `--severity blocker` and `--agent other` distinguished by tag `--tag keep`.
 
-- **Virtual empty (discovered).** On a fresh dir with no `log.jsonl`, run the binary directly against the discovered path (the helper always passes an explicit `--file`, which is the next bullet): `PAPERCUTS_DATA_DIR="$PAPERCUTS_VERIFY_DIR" target/release/papercuts list`. Exit `0`, `data.count` is `0`, `data.items` is `[]`, meta warns no file yet. Never exit 1.
+- **Virtual empty (discovered).** On a fresh dir with no `log.jsonl`, run the binary directly against the discovered path (the helper always passes an explicit `--file`, which is the next bullet): `PAPERCUTS_DATA_DIR="$PAPERCUTS_VERIFY_DIR" ./papercuts list`. Exit `0`, `data.count` is `0`, `data.items` is `[]`, meta warns no file yet. Never exit 1.
 - **Explicit missing.** Run `control-papercuts cli -- list` before any add in this fresh dir. Exit `66` with error code `not_found`, because the helper's injected `--file` is explicit.
 - **Default order.** Run `control-papercuts cli -- list --status all`. Items are ordered blocker, major/minor by rank, newest first within a rank; `data.total` equals the cut count.
 - **Filter.** Run `control-papercuts cli -- list --status all --severity blocker`. Only blocker items remain; `data.total` is the filtered count before any limit.

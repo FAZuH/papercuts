@@ -1,0 +1,79 @@
+namespace papercuts
+
+pub struct Meta {
+    file: Option<str> = .None
+    agent_source: Option<str> = .None
+    warnings: Vec<str> = []
+}
+
+/// A command's data and its envelope metadata.
+pub struct Reply {
+    data: J
+    meta: Meta
+}
+
+pub fn meta_json(meta: Meta) -> J {
+    let out: Vec<Member> = [m("contract", jn(1))]
+    if meta.file is .Some(v) {
+        out.push(m("file", js(v)))
+    }
+    if meta.agent_source is .Some(v) {
+        out.push(m("agent_source", js(v)))
+    }
+    if !meta.warnings.is_empty() {
+        out.push(m("warnings", strings(meta.warnings)))
+    }
+    .Obj(out)
+}
+
+pub fn success_envelope(move data: J, meta: Meta) -> J {
+    .Obj([m("ok", .Flag(true)), m("data", move data), m("meta", meta_json(meta))])
+}
+
+pub fn error_envelope(error: AppError) -> J {
+    .Obj([
+        m("ok", .Flag(false)),
+        m("error", .Obj([
+            m("code", js(error.code)),
+            m("message", js(error.message)),
+            m("details", sorted(error.details)),
+            m("retryable", .Flag(error.retryable)),
+            m("suggested_fix", js(error.suggested_fix)),
+        ])),
+        m("meta", meta_json(Meta {})),
+    ])
+}
+
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { AppError } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail from_errno(io_code(std.sys.IoError { kind: kind, path: "" }), "stdout"),
+    }
+}
+
+/// Command output. A reader that stops early (`| head`) is not a failure.
+pub fn write_output(text: str) needs { std.sys.Stdio } fails { AppError } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != std.sys.IoKind.BrokenPipe {
+                fail from_errno(io_code(std.sys.IoError { kind: kind, path: "" }), "stdout")
+            }
+        }
+    }
+}
+
+pub fn write_success(move data: J, pretty: bool, meta: Meta) needs { std.sys.Stdio } fails { AppError } {
+    let line = render(success_envelope(move data, meta), pretty)
+    line.push("\n")
+    write_output(line)?
+}
+
+pub fn write_error(error: AppError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(render(error_envelope(error), false))
+    error.exit_code
+}

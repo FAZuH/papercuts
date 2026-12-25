@@ -1,0 +1,110 @@
+namespace papercuts
+
+priv fn cli_t_run(args: Vec<str>) -> Cli needs { std.test.Asserts } fails { AppError } {
+    match parse_cli(args)? {
+        .Run(cli) => cli,
+        .Print(text) => {
+            std.test.fail_msg("expected a command, got text: $text")
+            fail invalid_argument("expected a command", text)
+        }
+    }
+}
+
+priv fn cli_t_rejects(args: Vec<str>) -> bool {
+    let result = try parse_cli(args)
+    result.is_err()
+}
+
+test "parser covers defaults aliases and globals" {
+    let cli = cli_t_run(["--file", "x", "log", "ouch", "--pretty"])?
+    assert cli.pretty
+    assert cli.file == .Some("x")
+    match cli.command {
+        .Add(args) => {
+            assert args.text == .Some("ouch")
+            assert args.severity == Severity.Minor
+        }
+        _ => std.test.fail_msg("expected add"),
+    }
+
+    let listed = cli_t_run(["list"])?
+    match listed.command {
+        .List(args) => {
+            assert args.status == StatusFilter.Open
+            assert args.limit == 50
+            assert args.format == OutputFormat.Json
+        }
+        _ => std.test.fail_msg("expected list"),
+    }
+
+    let table = cli_t_run(["list", "--format", "table"])?
+    match table.command {
+        .List(args) => {
+            assert args.format == OutputFormat.Table
+        }
+        _ => std.test.fail_msg("expected list"),
+    }
+}
+
+test "parser accepts mcp http flags" {
+    let bare = cli_t_run(["mcp", "--http"])?
+    match bare.command {
+        .Mcp(args) => {
+            assert args.http
+            assert args.bind.is_none()
+            assert args.auth_token_file.is_none()
+        }
+        _ => std.test.fail_msg("expected mcp"),
+    }
+
+    let full = cli_t_run(["mcp", "--http", "--bind", "127.0.0.1:9999", "--auth-token-file", "token.txt"])?
+    match full.command {
+        .Mcp(args) => {
+            match args.bind {
+                .Some(addr) => {
+                    assert addr.port() == 9999
+                }
+                .None => std.test.fail_msg("expected a bind address"),
+            }
+            assert args.auth_token_file == .Some("token.txt")
+        }
+        _ => std.test.fail_msg("expected mcp"),
+    }
+    assert cli_t_rejects(["mcp", "--bind", "not-an-addr"])
+}
+
+test "parser rejects bad values and missing required id" {
+    assert cli_t_rejects(["list", "--format", "jsonl"])
+    assert cli_t_rejects(["add", "x", "--severity", "critical"])
+    assert cli_t_rejects(["resolve"])
+    assert cli_t_rejects([])
+}
+
+test "parser accepts every command and stdin marker" {
+    let _ = cli_t_run(["add", "-"])?
+    let _ = cli_t_run(["list", "--status", "all"])?
+    let _ = cli_t_run(["resolve", "abcd"])?
+    let _ = cli_t_run(["schema", "record"])?
+    let _ = cli_t_run(["doctor"])?
+}
+
+test "parser accepts leading hyphen text values without swallowing following options" {
+    let added = cli_t_run(["add", "text", "--cmd", "-tool arg", "--evidence", "--detail note", "--agent", "tester"])?
+    match added.command {
+        .Add(args) => {
+            assert args.cmd == .Some("-tool arg")
+            assert args.evidence == .Some("--detail note")
+            assert args.agent == .Some("tester")
+        }
+        _ => std.test.fail_msg("expected add"),
+    }
+
+    let resolved = cli_t_run(["resolve", "abcd1234", "--note", "--retry after timeout", "--agent", "fixer"])?
+    match resolved.command {
+        .Resolve(args) => {
+            assert args.note == .Some("--retry after timeout")
+            assert args.agent == .Some("fixer")
+        }
+        _ => std.test.fail_msg("expected resolve"),
+    }
+}

@@ -1,0 +1,108 @@
+namespace papercuts
+
+const STORE_T_SIGXFSZ: i32 = 25
+
+priv fn store_t_cut_with_text(id: str, text: str) -> str {
+    "{\"kind\":\"cut\",\"id\":\"$id\",\"ts\":\"2026-07-09T00:00:00.000Z\",\"agent\":\"a\",\"text\":\"$text\",\"tags\":[],\"severity\":\"minor\",\"cwd\":\"/tmp\",\"repo\":null}"
+}
+
+priv fn store_t_cut(id: str) -> str {
+    store_t_cut_with_text(id, "x")
+}
+
+priv fn store_t_resolve(id: str) -> str {
+    "{\"kind\":\"resolve\",\"id\":\"$id\",\"ts\":\"2026-07-10T00:00:00.000Z\",\"agent\":\"a\",\"note\":null}"
+}
+
+/// Sets this test process's own soft file-size limit; each test runs in its own process.
+priv fn store_t_limit_file_size(bytes: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    // `$$PPID` is the test process.
+    let _ = std.sys.Process.run(std.sys.argv_command(["sh", "-c", "prlimit --pid $$PPID --fsize=$bytes:"]))?
+}
+
+// The failure is real rather than injected: with `SIGXFSZ` ignored and the file-size limit 8
+// bytes past the current end, the append writes 8 bytes and then gets `EFBIG`.
+test "batch append rollback restores a torn tail after partial write failure" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let dir = new_sandbox()?
+        let path = "$dir/cuts.jsonl"
+        let original = "{\"kind\":\"cut\"}\n{\"kind\":"
+        std.sys.write_text(path, original)?
+        let fd: std.os.Fd = open_exclusive(path, false)?
+        defer std.os.close_quiet(move fd)
+        let _ = std.sys.ProcSys.signal(STORE_T_SIGXFSZ, 1u64)
+        let limit: str = ""
+        limit.push_u64(original.len() + 8)
+
+        store_t_limit_file_size(limit)?
+        let result = try append_records(
+            mut fd,
+            path,
+            std.bytes.of_str(original).view_of(),
+            "{\"kind\":\"resolve\"}\n{\"kind\":\"resolve\"}\n",
+        )
+        store_t_limit_file_size("unlimited")?
+
+        match result {
+            .Ok(_) => std.test.fail_msg("the append must fail"),
+            .Err(error) => {
+                assert error.code == "io_error"
+                // 27 is `EFBIG`: the failure is the one set up above.
+                assert error.message.contains("os error 27")
+            }
+        }
+        assert std.sys.Fs.read_text(path)? == original
+        drop_sandbox(dir)?
+    }
+}
+
+priv struct StoreCase {
+    name: str
+    input: str
+    items: u64
+    resolved: bool
+    warnings: u64
+}
+
+test "fold matrix" {
+    let id = compute_id("2026-07-09T00:00:00.000Z", "a", "x", .Minor, [])
+    let cut = store_t_cut(id)
+    let conflicting = store_t_cut_with_text(id, "conflicting payload")
+    let resolve = store_t_resolve(id)
+    let orphan = store_t_resolve("pc_deadbeef0000")
+    let cases: Vec<StoreCase> = [
+        StoreCase { name: "cut", input: "$cut\n", items: 1, resolved: false, warnings: 0 },
+        StoreCase { name: "resolve before cut", input: "$resolve\n$cut\n", items: 1, resolved: true, warnings: 0 },
+        StoreCase {
+            name: "duplicates",
+            input: "$cut\n$cut\n$resolve\n$resolve\n",
+            items: 1,
+            resolved: true,
+            warnings: 2,
+        },
+        StoreCase {
+            name: "unknown malformed orphan",
+            input: "{\"kind\":\"future\"}\nnope\n$orphan\n$cut\n",
+            items: 1,
+            resolved: false,
+            warnings: 3,
+        },
+        StoreCase { name: "torn tail", input: "$cut\n{\"kind\":", items: 1, resolved: false, warnings: 1 },
+        StoreCase {
+            name: "all adversarial orderings interleaved",
+            input: "$resolve\n{\"kind\":\"future\"}\n$cut\n$cut\n$conflicting\n$resolve\n$orphan\nnope\n{\"kind\":",
+            items: 1,
+            resolved: true,
+            warnings: 6,
+        },
+    ]
+    for case in cases {
+        let folded = fold_bytes(std.bytes.of_str(case.input).view_of())
+        std.test.assert_eq("${case.name}: items", folded.items.len(), case.items)
+        if !folded.items.is_empty() {
+            std.test.assert_eq("${case.name}: status", folded.items[0].is_resolved(), case.resolved)
+            std.test.assert_eq("${case.name}: text", folded.items[0].cut.text.clone(), "x")
+        }
+        std.test.assert_eq("${case.name}: warnings", folded.warnings.len(), case.warnings)
+    }
+}

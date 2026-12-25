@@ -1,0 +1,213 @@
+namespace papercuts
+
+// Concurrency model at agent scale. Each case derives a per-agent script (adds, resolves of its
+// own and other agents' cuts, unknown-id resolves) from a seed, then runs 30 agent processes
+// against the real binary on one shared store, released together by a barrier. Invariants are
+// checked on exit codes, the raw log lines and the final list, never on interleaving order.
+
+const CONC_NOW_TS: str = "2026-07-09T18:30:00.123Z"
+const CONC_AGENTS: u64 = 30
+const CONC_UNKNOWN_ID: str = "pc_deadbeef0000"
+
+@derive(Copy, Eq)
+priv enum ConcKind {
+    Add
+    Resolve
+    ResolveUnknown
+}
+
+priv struct ConcOp {
+    kind: ConcKind
+    text: str
+    id: str
+}
+
+@derive(Copy)
+priv struct ConcLcg {
+    state: u64
+}
+
+priv fn ConcLcg.next(mut rng: ConcLcg) -> u64 {
+    rng.state = rng.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    rng.state >> 33
+}
+
+priv fn conc_agent_name(agent: u64) -> str {
+    "agent-$agent"
+}
+
+priv fn conc_add_text(seed: u64, agent: u64, slot: u64) -> str {
+    "seed$seed agent$agent add$slot"
+}
+
+priv fn conc_add(seed: u64, agent: u64, slot: u64) -> ConcOp {
+    let text = conc_add_text(seed, agent, slot)
+    ConcOp { kind: .Add, id: compute_id(CONC_NOW_TS, conc_agent_name(agent), text, .Minor, []), text: text }
+}
+
+priv fn conc_resolve(id: str) -> ConcOp {
+    ConcOp { kind: .Resolve, text: "", id: id.clone() }
+}
+
+priv fn conc_scripts(seed: u64) -> Vec<Vec<ConcOp>> {
+    // Phase 1: every agent has 1..=3 adds. Their texts and IDs are predictable, which lets a
+    // resolve target a cut that may not have landed yet.
+    let adds: Vec<Vec<ConcOp>> = []
+    for agent in 0..CONC_AGENTS {
+        let rng = ConcLcg { state: seed ^ 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(agent + 1) }
+        let slots: Vec<ConcOp> = []
+        for slot in 0..(1 + rng.next() % 3) {
+            slots.push(conc_add(seed, agent, slot))
+        }
+        adds.push(move slots)
+    }
+    // Phase 2: per-agent op scripts from independent streams.
+    let scripts: Vec<Vec<ConcOp>> = []
+    for agent in 0..CONC_AGENTS {
+        let rng = ConcLcg {
+            state: (seed ^ 0xA076_1D64_78BD_642Fu64).wrapping_add(agent.wrapping_mul(0xE703_7ED1_A0B4_28DBu64)),
+        }
+        let script: Vec<ConcOp> = []
+        let own_used: u64 = 0
+        for _ in 0..(1 + rng.next() % 4) {
+            let roll = rng.next() % 10
+            if roll <= 6 {
+                let slot = std.num.min(own_used, adds[agent].len() - 1)
+                own_used += 1
+                script.push(conc_add(seed, agent, slot))
+            } else if roll == 7 {
+                let slot = rng.next() % adds[agent].len()
+                script.push(conc_resolve(adds[agent][slot].id))
+            } else if roll == 8 {
+                let other = (agent + 1 + rng.next() % (CONC_AGENTS - 1)) % CONC_AGENTS
+                script.push(conc_resolve(adds[other][0].id))
+            } else {
+                script.push(ConcOp { kind: .ResolveUnknown, text: "", id: CONC_UNKNOWN_ID })
+            }
+        }
+        scripts.push(move script)
+    }
+    scripts
+}
+
+/// One agent's shell: wait at the barrier until all agents arrived, then run the script in
+/// order, printing each exit code on its own line. Sandbox paths and texts hold no quotes.
+priv fn conc_shell(dir: str, log: str, agent: u64, script: Vec<ConcOp>) -> std.sys.Command
+    needs { std.sys.Env, std.sys.FsSys }
+{
+    let binary = binary_path()
+    let name = conc_agent_name(agent)
+    let body = ": > ready.$agent\nwhile :; do set -- ready.*; [ $$# -ge $CONC_AGENTS ] && break; sleep 0.01; done\n"
+    for op in script {
+        let what: str = if op.kind == .Add { "add '${op.text}'" } else { "resolve '${op.id}'" }
+        body.push("'$binary' --file '$log' $what --agent '$name' >/dev/null 2>&1\necho $$?\n")
+    }
+    std.sys.Command {
+        program: "sh",
+        args: ["-c", body],
+        cwd: dir.clone(),
+        env: .Some(test_env(dir, [])),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000,
+    }
+}
+
+priv fn conc_case(seed: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let dir = new_sandbox()?
+    let log = "$dir/cuts.jsonl"
+    let scripts = conc_scripts(seed)
+    let shells: Vec<std.sys.Command> = []
+    for agent in 0..CONC_AGENTS {
+        shells.push(conc_shell(dir, log, agent, scripts[agent]))
+    }
+    let outputs = std.sys.run_batch(shells, CONC_AGENTS)?
+
+    let added: Map<str, str> = Map.new()
+    let resolved: Set<str> = Set.new()
+    for agent in 0..CONC_AGENTS {
+        let exits: Vec<str> = []
+        for line in outputs[agent].stdout.lines() {
+            exits.push(line.clone())
+        }
+        std.test.assert_eq("seed $seed agent $agent: ops run", exits.len(), scripts[agent].len())
+        for i in 0..exits.len() {
+            let exit = std.num.parse_u64(exits[i])?
+            let id = scripts[agent][i].id.clone()
+            match scripts[agent][i].kind {
+                .Add => {
+                    std.test.assert_eq("seed $seed: add must succeed under concurrency: $id", exit, 0)
+                    if exit == 0 {
+                        added.insert(id, scripts[agent][i].text.clone())
+                    }
+                }
+                .ResolveUnknown => std.test.assert_eq("seed $seed: unknown id resolve must be not_found", exit, 66),
+                .Resolve => {
+                    if exit != 0 && exit != 66 {
+                        std.test.fail_msg("seed $seed: resolve exit $exit for $id")
+                    }
+                    if exit == 0 {
+                        let _ = resolved.insert(id)
+                    }
+                }
+            }
+        }
+    }
+
+    // Adds for the same text, agent and timestamp are idempotent, so one agent's script may
+    // repeat an ID; the store must hold each such ID exactly once.
+    let raw: str = if std.sys.Fs.exists(log)? { std.sys.Fs.read_text(log)? } else { "" }
+    if !raw.is_empty() && !raw.ends_with("\n") {
+        std.test.fail_msg("seed $seed: log must end newline-terminated under concurrency")
+    }
+    let cut_ids: Set<str> = Set.new()
+    let resolve_events: Set<str> = Set.new()
+    for line in raw.lines() {
+        let kind = field(line, "kind")
+        if kind == "cut" {
+            let id = field(line, "id")
+            std.test.assert_eq("stored cut text for $id", field(line, "text"), added.lookup(id) ?? "<no add>")
+            if !cut_ids.insert(id.clone()) {
+                std.test.fail_msg("duplicate cut in log: $id")
+            }
+        } else if kind == "resolve" {
+            let id = field(line, "id")
+            if !resolve_events.insert(id.clone()) {
+                std.test.fail_msg("duplicate resolve events for $id")
+            }
+            if !resolved.contains(id) {
+                std.test.fail_msg("resolve event without a successful resolve for $id")
+            }
+        } else {
+            std.test.fail_msg("corrupt log line or unexpected event kind: $line")
+        }
+    }
+    std.test.assert_eq("seed $seed: stored cuts != successful distinct adds", cut_ids.len(), added.len())
+
+    let listed = run_args(dir, ["--file", log, "list", "--status", "all", "--limit", "10000"])?
+    std.test.assert_eq("final list must succeed", listed.code, 0)
+    let count: str = ""
+    count.push_u64(added.len())
+    std.test.assert_eq("seed $seed: list count", field(listed.stdout, "data.count"), count)
+    let items = field(listed.stdout, "data.items")
+    for i in 0..added.len() {
+        let id = field(items, "$i.id")
+        let want: str = if resolved.contains(id) { "resolved" } else { "open" }
+        std.test.assert_eq("final status for $id (seed $seed)", field(items, "$i.status"), want)
+    }
+    std.test.assert_eq("seed $seed: no further items", field(items, "${added.len()}"), "<missing>")
+    drop_sandbox(dir)?
+}
+
+// 2 cases per seed: 16 over the 8 default seeds.
+test "thirty agents concurrent add resolve never lose or double apply" (seed: u64) {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let rng = std.rand.seeded(seed)
+        for _ in 0..2 {
+            conc_case(rng.below(4_294_967_296))?
+        }
+    }
+}

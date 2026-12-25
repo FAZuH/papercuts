@@ -1,0 +1,202 @@
+namespace papercuts
+
+/// Why a parsed line is not a record; the message `doctor` reports.
+pub struct BadRecord {
+    reason: str
+}
+
+priv fn describe(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "boolean `true`" } else { "boolean `false`" },
+        .Number { .. } => {
+            let text = v.encode()
+            if text.contains(".") || text.contains("e") || text.contains("E") {
+                "floating point `$text`"
+            } else {
+                "integer `$text`"
+            }
+        }
+        .Str { value } => "string \"$value\"",
+        .List { .. } => "sequence",
+        .Object { .. } => "map",
+    }
+}
+
+priv fn want_str(v: std.json.Value) -> str fails { BadRecord } {
+    match v.as_str() {
+        .Some(s) => s,
+        .None => fail BadRecord { reason: "invalid type: ${describe(v)}, expected a string" },
+    }
+}
+
+priv fn want_opt_str(v: std.json.Value) -> Option<str> fails { BadRecord } {
+    if v.is_null() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(want_str(v)?)
+    }
+}
+
+priv fn want_tags(v: std.json.Value) -> Vec<str> fails { BadRecord } {
+    if !v.is_array() {
+        fail BadRecord { reason: "invalid type: ${describe(v)}, expected a sequence" }
+    }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            out.push(want_str(item)?)
+        }
+    }
+    out
+}
+
+priv fn want_exit(v: std.json.Value) -> Option<i32> fails { BadRecord } {
+    if v.is_null() {
+        return Option<i32>.None
+    }
+    match v.as_i64() {
+        .Some(n) => {
+            if n < -2_147_483_648 || n > 2_147_483_647 {
+                fail BadRecord { reason: "invalid value: integer `$n`, expected i32" }
+            }
+            Option<i32>.Some(n.to_i32())
+        }
+        .None => fail BadRecord { reason: "invalid type: ${describe(v)}, expected i32" },
+    }
+}
+
+priv fn object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            let key: str = std.buf.get(keys, i).clone()
+            if seen.insert(key.clone()) {
+                out.push(key)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn decode_evidence(v: std.json.Value) -> Option<Evidence> fails { BadRecord } {
+    if v.is_null() {
+        return Option<Evidence>.None
+    }
+    if !v.is_object() {
+        fail BadRecord { reason: "invalid type: ${describe(v)}, expected struct Evidence" }
+    }
+    let e = Evidence { cmd: .None, exit: .None, stderr: .None, note: .None }
+    for key in object_keys(v) {
+        if v.get_view(key) is .Some(item) {
+            if key == "cmd" {
+                e.cmd = want_opt_str(item)?
+            } else if key == "exit" {
+                e.exit = want_exit(item)?
+            } else if key == "stderr" {
+                e.stderr = want_opt_str(item)?
+            } else if key == "note" {
+                e.note = want_opt_str(item)?
+            }
+        }
+    }
+    Option<Evidence>.Some(e)
+}
+
+priv fn require(seen: Set<str>, names: Vec<str>) fails { BadRecord } {
+    for name in names {
+        if !seen.contains(name) {
+            fail BadRecord { reason: "missing field `$name`" }
+        }
+    }
+}
+
+pub fn decode_cut(v: std.json.Value) -> CutRecord fails { BadRecord } {
+    let cut = CutRecord {
+        id: "",
+        ts: "",
+        agent: "",
+        text: "",
+        tags: [],
+        severity: .Minor,
+        cwd: "",
+        repo: .None,
+        evidence: .None,
+    }
+    let seen: Set<str> = Set.new()
+    for key in object_keys(v) {
+        if v.get_view(key) is .Some(item) {
+            seen.insert(key.clone())
+            if key == "kind" {
+                let _ = want_str(item)?
+            } else if key == "id" {
+                cut.id = want_str(item)?
+            } else if key == "ts" {
+                cut.ts = want_str(item)?
+            } else if key == "agent" {
+                cut.agent = want_str(item)?
+            } else if key == "text" {
+                cut.text = want_str(item)?
+            } else if key == "tags" {
+                cut.tags = want_tags(item)?
+            } else if key == "severity" {
+                let name = want_str(item)?
+                cut.severity = match parse_severity(name) {
+                    .Some(s) => s,
+                    .None => fail BadRecord {
+                        reason: "unknown variant `$name`, expected one of `minor`, `major`, `blocker`",
+                    },
+                }
+            } else if key == "cwd" {
+                cut.cwd = want_str(item)?
+            } else if key == "repo" {
+                cut.repo = want_opt_str(item)?
+            } else if key == "evidence" {
+                cut.evidence = decode_evidence(item)?
+            }
+        }
+    }
+    require(seen, ["kind", "id", "ts", "agent", "text", "tags", "severity", "cwd"])?
+    cut
+}
+
+pub fn decode_resolve(v: std.json.Value) -> ResolveRecord fails { BadRecord } {
+    let r = ResolveRecord { id: "", ts: "", agent: "", note: .None }
+    let seen: Set<str> = Set.new()
+    for key in object_keys(v) {
+        if v.get_view(key) is .Some(item) {
+            seen.insert(key.clone())
+            if key == "kind" {
+                let _ = want_str(item)?
+            } else if key == "id" {
+                r.id = want_str(item)?
+            } else if key == "ts" {
+                r.ts = want_str(item)?
+            } else if key == "agent" {
+                r.agent = want_str(item)?
+            } else if key == "note" {
+                r.note = want_opt_str(item)?
+            }
+        }
+    }
+    require(seen, ["kind", "id", "ts", "agent"])?
+    r
+}
+
+/// The `kind` of a parsed line, when it is an object with a string `kind`.
+pub fn line_kind(v: std.json.Value) -> Option<str> {
+    match v.get_view("kind") {
+        .Some(k) => k.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn parse_line(raw: [u8]) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(std.json.Value.parse_bytes(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
