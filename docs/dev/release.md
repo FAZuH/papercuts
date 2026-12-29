@@ -26,8 +26,9 @@ so that file declares `workflow_call` too.
    the tag, create the GitHub Release with the build artifacts, open a
    `chore/release-vX.Y.Z` PR to `main`, and post to Discord when
    `DISCORD_RELEASE_WEBHOOK_URL` is set. The PR and Discord steps are
-   best-effort: a failure there fails the step with a warning but not the
-   release, so the jobs after it still run.
+   best-effort: a failure there fails the step but not the release, so the
+   jobs after it still run. The PR step also prints a warning with the manual
+   recovery.
 
 Jobs that `release.yml` runs after the release (a Docker image push) start once
 the tag exists.
@@ -41,7 +42,7 @@ the tag exists.
 | Registry publish | No tag, no GitHub Release; part of a crate workspace may be published | "Re-run failed jobs"; published versions are skipped |
 | Publish, before the tag push (including the hook) | No tag, no GitHub Release; the registry has the version | "Re-run failed jobs" |
 | GitHub Release, after the tag push | Tag pushed, `main` unchanged | Delete the tag, then "Re-run failed jobs" |
-| Opening the PR, Discord post | Release is public; the step shows failed with a warning and the run continues | Open the PR from `chore/release-vX.Y.Z` by hand; if that branch was not pushed, create it from the tag |
+| Opening the PR, Discord post | Release is public; the step shows failed and the run continues | Open the PR from `chore/release-vX.Y.Z` by hand; if that branch was not pushed, create it from the tag. The PR step prints a warning with the same recovery |
 | Image push after the release | Release is public | "Re-run failed jobs" |
 
 Prefer a re-run to a new dispatch once a registry has the version: a new
@@ -57,10 +58,25 @@ it from their own accounts: they use FAZuH's `gh` login, so the actor check
 cannot stop an agent acting as FAZuH.
 
 After the run, open the release PR. It is opened by `github-actions[bot]`, so
-its CI runs wait in an approval-required state: press
-**Approve workflows to run**, wait for the checks, then merge it with a
-merge commit. A squash or rebase leaves the tagged commit out of `main`, and the
-next release refuses to start while the latest tag is not reachable from `main`.
+GitHub holds its `pull_request` CI run in `action_required` (runs for PRs
+created with `GITHUB_TOKEN` wait for a write-access user to approve). Find
+the run and approve it:
+
+```sh
+gh run list --repo <owner>/<repo> --branch chore/release-vX.Y.Z --event pull_request --status action_required --json databaseId
+gh api --method POST repos/<owner>/<repo>/actions/runs/<run-id>/approve
+```
+
+`gh run approve` does not exist; pressing **Approve workflows to run** on the
+PR is the UI equivalent. Wait for the checks, then approve the PR and merge
+it with a merge commit. A squash or rebase leaves the tagged commit out of
+`main`, and the next release refuses to start while the latest tag is not
+reachable from `main`.
+
+The release PR gets no automatic Board review task (the sync only covers
+owner-authored commits). Create a `review` task by hand in channel `review`
+(`Review <owner/repo#n> at <sha>`), or add the `ready-for-agent` label where
+the repo has it, before merging through the normal review flow (`pr-land`).
 
 `release-preview.cjs` without `--bump` uses `.github/.config.cjs` `whatBump`
 instead: a `chore!(minor)` commit makes a minor release, `chore!(major)` a
@@ -71,7 +87,9 @@ major one, and everything else is a patch. The preview script is documented in
 
 - Settings -> Actions -> General -> **Allow GitHub Actions to create and
   approve pull requests** on (`can_approve_pull_request_reviews: true`).
-  Without it the release is published but the PR is not opened.
+  Without it the release is published but the PR is not opened. This lets the
+  workflow open the PR; it does not start its CI. Approve the `action_required`
+  run as above.
 
   ```sh
   printf '%s' '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}' \
@@ -96,22 +114,23 @@ too.
 
 ## Repository build
 
-`build.yml`, `pull-request.yml` and `release.yml` belong to the repository
-(`release.yml` is shipped for rust-site). `build.yml` must:
+The `rust` module ships its CI helpers, `typescript` and `rust-site` ship
+`build.yml`, and `rust-site` ships `pull-request.yml` and `release.yml`;
+`release` ships `release.yml`. Elsewhere `build.yml` and `pull-request.yml`
+belong to the repository.
 
-- declare the `binary-name` input. The Rust release passes it, and the
-  default artifact pattern attached to the GitHub Release is
-  `<binary-name>-*`;
-- upload the release artifacts under names that pattern selects, only on a
-  release build (`upload-binary: true`, passed as
-  `upload-binary: ${{ inputs.build-binaries }}`). CI runs in the same workflow
-  run as the release, and the publish job downloads every matching artifact of
-  the run; artifact names are also unique per run, so a CI upload of the
-  release names fails the release build. `pull-request.yml` calls the build
-  with `upload-binary: false`.
+A `build.yml` called by the Rust release must declare the `binary-name` input.
+When `build-binaries` is on, the release attaches the run's artifacts matching
+`artifact-pattern`, or `<binary-name>-*` by default. A binary build uploads
+its artifacts only on a release build (`upload-binary: true`, passed as
+`upload-binary: ${{ inputs.build-binaries }}`; `pull-request.yml` passes
+false).
 
-Python and TypeScript builds upload no release artifacts; their release
-attaches none.
+CI runs in the same workflow run as the release, and artifact names are unique
+per run: a CI job must not upload an artifact named like the release build's.
+The shipped TypeScript `build.yml` uploads `dist`, so a `pull-request.yml`
+must not call it (none does today). Python and TypeScript releases attach no
+build artifacts.
 
 ## Pre-publish hook
 
