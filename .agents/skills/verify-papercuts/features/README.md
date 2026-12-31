@@ -6,7 +6,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - Build once: `cargo build --release` in the repo root.
 - Fresh isolated store per run: `export PAPERCUTS_VERIFY_DIR="$(mktemp -d /tmp/opencode/papercuts-verify.XXXXXX)"`.
-- Put the control helper on `PATH`: `export PATH="$PWD/.opencode/skills/verify-papercuts/scripts:$PATH"`.
+- Put the control helper on `PATH`: `export PATH="$PWD/.agents/skills/verify-papercuts/scripts:$PATH"`.
 - Clock pinned by the helper (`PAPERCUTS_NOW=2026-07-09T18:30:00.123456Z`) so IDs in evidence are reproducible; identical re-`add` therefore dedupes (`changed:false`).
 - Run `control-papercuts doctor` and require every line to start `ok`.
 - Never drive the default global store; the helper injects `--file $PAPERCUTS_VERIFY_DIR/log.jsonl` and unsets the discovery env vars.

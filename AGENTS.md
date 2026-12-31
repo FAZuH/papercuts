@@ -21,8 +21,8 @@ For focused Rust tests, `cargo test` accepts one positional filter: use one shar
 
 ## Verification skills (control)
 
-- Live lane: `.opencode/skills/verify-papercuts/` (skill `verify-papercuts`) is this repo's `control-cli` — drive the real binary/MCP to prove behavior via its `features/` map. Load it whenever a playbook names a control skill.
-- Formal lane: `.opencode/skills/verify-papercuts-formal/` (skill `verify-papercuts-formal`) — tear-pbt model properties for fold/lock/append in `store.rs`; required reading before changing covered code.
+- Live lane: `.agents/skills/verify-papercuts/` (skill `verify-papercuts`) is this repo's `control-cli` — drive the real binary/MCP to prove behavior via its `features/` map. Load it whenever a playbook names a control skill.
+- Formal lane: `.agents/skills/verify-papercuts-formal/` (skill `verify-papercuts-formal`) — tear-pbt model properties for fold/lock/append in `store.rs`; required reading before changing covered code.
 
 ## Layout
 

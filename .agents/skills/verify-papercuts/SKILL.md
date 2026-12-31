@@ -22,7 +22,7 @@ Launch = build once, then drive each run in its own isolated data dir.
 ```sh
 cargo build --release
 export PAPERCUTS_VERIFY_DIR="$(mktemp -d /tmp/opencode/papercuts-verify.XXXXXX)"
-export PATH="$PWD/.opencode/skills/verify-papercuts/scripts:$PATH"
+export PATH="$PWD/.agents/skills/verify-papercuts/scripts:$PATH"
 mkdir -p "$PAPERCUTS_VERIFY_DIR/evidence"
 ```
 
@@ -128,4 +128,4 @@ Proof standards:
 - `control-papercuts stop` — stop the server this helper started.
 
 Maintenance: load `maintain-verification-skill` to audit this skill and its
-feature map (its OpenCode path is `.opencode/skills/verify-*/`).
+feature map (its path is `.agents/skills/verify-*/`).
